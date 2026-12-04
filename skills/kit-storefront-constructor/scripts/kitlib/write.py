@@ -1,6 +1,6 @@
 """Write core: full-replace PUT body assembly and local integrity gates.
 
-The only write transport is ``PUT /constructor/content`` — a full replace of every page.
+The only write transport is ``PUT /constructor`` — a full replace of every page.
 The price of an assembly mistake is the whole storefront, so every gate below runs
 locally, before any confirmation prompt, token load, or network access.
 """
@@ -8,19 +8,35 @@ locally, before any confirmation prompt, token load, or network access.
 from __future__ import annotations
 
 import copy
+import json
+from dataclasses import dataclass
 
+from kitlib import compact as compact_engine
 from kitlib import pages as pages_engine
 from kitlib import schema as schema_engine
+from kitlib import templates as template_engine
 from kitlib import workspace as ws
-from kitlib.common import UsageError, require_mapping, validated_pages
+from kitlib.common import (
+    DEFINITION_REF_PREFIX,
+    MYSTIQUE_WIDGET,
+    PARTIAL_DEFINITION_PREFIX,
+    UsageError,
+    require_mapping,
+    validated_pages,
+)
 
 # Read-shape page fields the PUT request schema does not accept (PageWithUsagesCount
 # extras on top of Page in api/experimental/openapi.yaml).
 READ_ONLY_PAGE_FIELDS = ("categories_count", "collections_count", "product_cards_count")
 DEFAULT_COMMIT_MESSAGE = "Обновление контента конструктора через API"
-MYSTIQUE_WIDGET = "YandexKit.Mystique"
 # What the server stores once per section id and reads from the parent copy.
 COMPOSITE_SHARED_FIELDS = ("widget", "template_id", "settings")
+
+
+@dataclass(frozen=True)
+class SettingsValidation:
+    errors: tuple[str, ...] = ()
+    schema_errors: tuple[str, ...] = ()
 
 
 def page_for_put(page: "dict[str, object]") -> "dict[str, object]":
@@ -52,6 +68,7 @@ def build_put_body(
         "base_version_id": workspace.base_version_id,
         "commit_message": commit_message,
     }
+    body["pages"], body["settings"] = compact_engine.pack_pages(body["pages"])
     if not activate:
         body["activate"] = False
     return body
@@ -63,29 +80,8 @@ def _is_protected_page(page: "dict[str, object]") -> bool:
     return bool(alias) and page.get("variant_type") == "default"
 
 
-def _neutralize_partials_refs(node: object) -> object:
-    """Replace `#/definitions/partials/...` refs with a permissive schema.
-
-    Fragment partials are rendered server-side from section_template_fragments; there is
-    no local schema to check against, and failing every fragment-using template closed
-    would make most live custom sections uneditable.
-    """
-    if isinstance(node, dict):
-        reference = node.get("$ref")
-        if isinstance(reference, str) and reference.startswith("#/definitions/partials/"):
-            return {}
-        return {key: _neutralize_partials_refs(value) for key, value in node.items()}
-    if isinstance(node, list):
-        return [_neutralize_partials_refs(item) for item in node]
-    return node
-
-
-def _template_schema(
-    workspace: ws.Workspace, template_id: str
-) -> "tuple[dict[str, object] | None, str | None]":
-    """A template's json_schema decoded, partials refs neutralized; or None and why not."""
-    import json
-
+def _template_schema(workspace: ws.Workspace, template_id: str) -> "tuple[dict[str, object] | None, str | None]":
+    """A template's json_schema decoded; or None and why not."""
     try:
         template = ws.section_template(workspace.base, template_id)
     except UsageError as error:
@@ -99,7 +95,7 @@ def _template_schema(
         return None, f"template {template_id} json_schema is invalid JSON: {error.msg}"
     if not isinstance(decoded, dict):
         return None, f"template {template_id} json_schema must decode to an object"
-    return _neutralize_partials_refs(decoded), None  # type: ignore[return-value]
+    return decoded, None
 
 
 def _external_definitions(schema: "dict[str, object]") -> "list[str]":
@@ -115,8 +111,8 @@ def _external_definitions(schema: "dict[str, object]") -> "list[str]":
     def walk(node: object) -> None:
         if isinstance(node, dict):
             reference = node.get("$ref")
-            if isinstance(reference, str) and reference.startswith("#/definitions/"):
-                name = reference[len("#/definitions/") :]
+            if isinstance(reference, str) and reference.startswith(DEFINITION_REF_PREFIX):
+                name = reference[len(DEFINITION_REF_PREFIX) :]
                 if name not in own:
                     found.add(name)
             for value in node.values():
@@ -134,64 +130,83 @@ def _mystique_errors(
     workspace: ws.Workspace,
     schema_document: "dict[str, object] | None",
     label: str,
-) -> "tuple[list[str], list[str]]":
+) -> "tuple[SettingsValidation, list[str]]":
     """A custom section's validation errors, and the storefront editor models it lacked.
 
-    The second value is non-empty only when there is no widget schema and these settings
-    reach a definition the template takes from it: then nothing can be said about them
-    until `schema fetch` for the store. Settings that never reach one validate fully
-    against the template alone — the validator resolves a `$ref` only where it walks.
+    The second value names missing storefront editor models. Schema structure is
+    checked before values, including optional fields and every bound partial, so an
+    unresolved definition cannot disappear merely because a setting is absent.
     """
     template_id = section.get("template_id")
     if not isinstance(template_id, str) or not template_id:
-        return [f"{label}: a {MYSTIQUE_WIDGET} section requires template_id"], []
+        return SettingsValidation(schema_errors=(f"{label}: a {MYSTIQUE_WIDGET} section requires template_id",)), []
     decoded, problem = _template_schema(workspace, template_id)
     if decoded is None:
-        return [f"{label}: {problem}"], []
-    # Live template schemas resolve editor models (ImageModel, LinkSource, TextArea, …)
-    # against the BFF definitions, and fragment refs against `#/definitions/partials/…`,
-    # which exists nowhere as a schema — fragments carry their own schema server-side.
-    # Combined resolution: own definitions win, BFF definitions fill the editor models,
-    # and partials refs are treated as unconstrained rather than failing every template.
-    template_definitions = decoded.get("definitions")
-    template_definitions = template_definitions if isinstance(template_definitions, dict) else {}
-    combined_definitions: "dict[str, object]" = {}
-    if schema_document is not None:
-        bff_definitions = schema_document.get("definitions")
-        if isinstance(bff_definitions, dict):
-            combined_definitions.update(bff_definitions)
-    combined_definitions.update(template_definitions)
+        return SettingsValidation(schema_errors=(f"{label}: {problem}",)), []
+    try:
+        template = ws.section_template(workspace.base, template_id)
+        catalog = workspace.base.get("section_template_fragments", [])
+        roots = template.get("used_fragments")
+        if roots is None:
+            if catalog:
+                raise UsageError("Workspace lacks this template's fragment bindings; run 'content pull' again.")
+            roots = []
+        selected = template_engine.reachable_fragments(roots, catalog)
+        decoded, combined_definitions = template_engine.combined_schema(json.dumps(decoded), selected, schema_document)
+    except UsageError as error:
+        return SettingsValidation(schema_errors=(f"{label}: {error}",)), []
     settings = section.get("settings")
     try:
+        template_engine.check_schemas(decoded, selected, combined_definitions)
         messages = schema_engine.validate_instance(
             settings if settings is not None else {}, decoded, combined_definitions
         )
     except schema_engine.MissingDefinition as error:
-        external = _external_definitions(decoded)
+        documents = [decoded] + [
+            combined_definitions[f"{PARTIAL_DEFINITION_PREFIX}{item['function']}"] for item in selected
+        ]
+        external = sorted(
+            {
+                name
+                for document in documents
+                for name in _external_definitions(document)
+                if name not in combined_definitions and not name.startswith(PARTIAL_DEFINITION_PREFIX)
+            }
+        )
         if schema_document is None and error.name in external:
-            return [
-                f"{label}: template {template_id} takes editor models ({', '.join(external[:5])}) from "
-                "the storefront's widget schema, and no widget schema is known for this workspace's "
-                "storefront; pass the store's own address with --bff-url (or set "
-                "KIT_BFF_BASE_URL) and run 'schema fetch' first"
-            ], external
+            return (
+                SettingsValidation(
+                    schema_errors=(
+                        f"{label}: template {template_id} takes editor models ({', '.join(external[:5])}) from "
+                        "the storefront's widget schema, and no widget schema is known for this workspace's "
+                        "storefront; pass the store's own address with --bff-url (or set "
+                        "KIT_BFF_BASE_URL) and run 'schema fetch' first",
+                    )
+                ),
+                external,
+            )
         build = schema_document.get("buildVersion") if schema_document is not None else None
         where = f"the cached widget schema (build {build})" if schema_document is not None else "any schema"
-        return [
-            f"{label}: template {template_id} refers to {error.name}, which neither the template nor "
-            f"{where} defines; refresh the schema with 'schema fetch --force', and if it stays, "
-            "the template itself is broken"
-        ], []
+        return (
+            SettingsValidation(
+                schema_errors=(
+                    f"{label}: template {template_id} refers to {error.name}, which neither the template nor "
+                    f"{where} defines; refresh the schema with 'schema fetch --force', and if it stays, "
+                    "the template itself is broken",
+                )
+            ),
+            [],
+        )
     except UsageError as error:
-        return [f"{label}: template {template_id}: {error}"], []
-    return [f"{label}: {message}" for message in messages], []
+        return SettingsValidation(schema_errors=(f"{label}: template {template_id}: {error}",)), []
+    return SettingsValidation(errors=tuple(f"{label}: {message}" for message in messages)), []
 
 
 def bff_models_needed(section: "dict[str, object]", workspace: ws.Workspace) -> "list[str]":
-    """The editor models a custom section's settings need from a widget schema not at hand.
+    """Missing editor models in a custom template or its bound fragment schemas.
 
-    Empty when the settings validate against the template alone, or the section is not a
-    custom one.
+    Optional fields count even without a setting value. Empty for native sections or
+    schemas whose references resolve without the storefront schema.
     """
     if section.get("widget") != MYSTIQUE_WIDGET:
         return []
@@ -202,11 +217,11 @@ def _validate_section_settings(
     section: "dict[str, object]",
     workspace: ws.Workspace,
     schema_document: "dict[str, object] | None",
-) -> "list[str]":
+) -> SettingsValidation:
     """Validate one changed section's settings against its authoritative schema.
 
-    A schema problem — a template referring to a definition nobody has, a broken cached
-    schema — comes back as an error of this section, never as an exception out of a gate.
+    Schema failures are separate from value errors: they must never be subtracted as
+    pre-existing drift, because the rest of the settings could not be checked.
     """
     widget = section.get("widget")
     settings = section.get("settings")
@@ -214,21 +229,23 @@ def _validate_section_settings(
     if widget == MYSTIQUE_WIDGET:
         return _mystique_errors(section, workspace, schema_document, label)[0]
     if schema_document is None:
-        return [
-            f"{label}: a built-in widget cannot be checked without the cached widget schema; "
-            "run 'schema fetch' first"
-        ]
+        return SettingsValidation(
+            schema_errors=(
+                f"{label}: a built-in widget cannot be checked without the cached widget schema; "
+                "run 'schema fetch' first",
+            )
+        )
     try:
         node = schema_engine.widget_schema(schema_document, str(widget))
     except UsageError as error:
-        return [f"{label}: {error}"]
+        return SettingsValidation(schema_errors=(f"{label}: {error}",))
     definitions = schema_document["definitions"]
     assert isinstance(definitions, dict)
     try:
         messages = schema_engine.validate_instance(settings if settings is not None else {}, node, definitions)
     except UsageError as error:
-        return [f"{label}: {error}"]
-    return [f"{label}: {message}" for message in messages]
+        return SettingsValidation(schema_errors=(f"{label}: {error}",))
+    return SettingsValidation(errors=tuple(f"{label}: {message}" for message in messages))
 
 
 def introduced_errors(
@@ -244,7 +261,8 @@ def introduced_errors(
     the schema says number). Blocking on pre-existing drift would make such sections
     uneditable; only errors absent from the base settings block the write.
     """
-    return [error for error in _validate_section_settings(section, workspace, schema_document) if error not in baseline]
+    validation = _validate_section_settings(section, workspace, schema_document)
+    return list(validation.schema_errors) + [error for error in validation.errors if error not in baseline]
 
 
 def _baseline_errors(
@@ -258,11 +276,11 @@ def _baseline_errors(
     ``reference`` is the base section with the same id, or — for a copy made under a new id
     (`page add --copy-layout-from default`) — the base section it was copied from; judged
     under the edited section's id, so the messages compare. Empty when there is nothing to
-    start from or no schema: the fail-closed "no cached schema" error never cancels itself.
+    start from. Only value errors form the baseline; schema failures never cancel themselves.
     """
-    if reference is None or schema_document is None:
+    if reference is None:
         return ()
-    return tuple(_validate_section_settings(dict(reference, id=section.get("id")), workspace, schema_document))
+    return _validate_section_settings(dict(reference, id=section.get("id")), workspace, schema_document).errors
 
 
 def inherited_drift(
@@ -285,8 +303,8 @@ def inherited_drift(
         section = copies[0][2]
         label = f"section {section_id} ({section.get('widget')}): "
         errors = [
-            error[len(label):] if error.startswith(label) else error
-            for error in _validate_section_settings(section, workspace, schema_document)
+            error[len(label) :] if error.startswith(label) else error
+            for error in _validate_section_settings(section, workspace, schema_document).errors
         ]
         if errors:
             found.append({"section_id": section_id, "widget": section.get("widget"), "findings": errors[:3]})
@@ -316,7 +334,7 @@ def check_gates(
     # them, so a difference here means the workspace was hand-edited.
     if workspace.content.get("section_templates") != workspace.base.get("section_templates"):
         errors.append(
-            "section_templates differ from the base snapshot; PUT /constructor/content does not "
+            "section_templates differ from the base snapshot; PUT /constructor does not "
             "transmit templates, so this change can neither be written nor previewed. Templates "
             "live outside content versions: to change a custom section's markup, create a NEW "
             "template with 'templates create', add it to the snapshot with 'content templates-sync' "
@@ -376,12 +394,8 @@ def check_gates(
         # A rebind can leave the settings byte-identical and still invalidate them: the
         # schema that judges them belongs to the template, so a moved section is as much
         # a candidate for re-checking as an edited one.
-        template_changed = (
-            not is_new and section.get("template_id") != base_section.get("template_id")
-        )
-        settings_changed = (
-            is_new or template_changed or section.get("settings") != base_section.get("settings")
-        )
+        template_changed = not is_new and section.get("template_id") != base_section.get("template_id")
+        settings_changed = is_new or template_changed or section.get("settings") != base_section.get("settings")
         if settings_changed:
             # Built from the base section as the server had it — template included — because
             # judging the old settings under the *new* template would whitelist exactly the
@@ -396,11 +410,7 @@ def check_gates(
         # and is not re-litigated.
         if is_new or template_changed:
             slot = pages_engine.template_chrome_slot(workspace.base, section.get("template_id"))
-            if (
-                slot is not None
-                and section.get("widget") == MYSTIQUE_WIDGET
-                and section.get("section_type") == "usual"
-            ):
+            if slot is not None and section.get("widget") == MYSTIQUE_WIDGET and section.get("section_type") == "usual":
                 errors.append(
                     f"section {sid}: template {section.get('template_id')} is a store-wide {slot} "
                     f"(alias {pages_engine.CHROME_WIDGET_BY_SLOT[slot]}) placed as a regular page "
@@ -482,7 +492,7 @@ def build_push_plan(
             "immediately re-activates a copy of the current content in the same transaction"
         )
     plan: "dict[str, object]" = {
-        "operation": "PUT /constructor/content",
+        "operation": "PUT /constructor",
         "semantics": semantics,
         "activate": activate,
         "base_version_id": workspace.base_version_id,
@@ -649,7 +659,5 @@ def count_mismatches(
         ("expected_sections_count", "sections_count"),
     ):
         if plan[local_key] != response[remote_key]:
-            mismatches.append(
-                f"{remote_key}: server wrote {response[remote_key]}, locally expected {plan[local_key]}"
-            )
+            mismatches.append(f"{remote_key}: server wrote {response[remote_key]}, locally expected {plan[local_key]}")
     return mismatches

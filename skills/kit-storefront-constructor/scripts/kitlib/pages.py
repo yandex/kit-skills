@@ -56,7 +56,7 @@ import re
 import uuid
 from typing import Callable  # noqa: F401  (named in a string annotation)
 
-from kitlib.common import UsageError, validated_pages
+from kitlib.common import DEFINITION_REF_PREFIX, MYSTIQUE_WIDGET, UsageError, validated_pages
 
 PATTERN_DELIMITER = "~"
 
@@ -242,7 +242,7 @@ HIDEABLE_SECTION_WIDGETS = frozenset(
         "YandexKit.FeaturedProducts",
         "YandexKit.ImageWithText",
         "YandexKit.LoyaltyProgram",
-        "YandexKit.Mystique",
+        MYSTIQUE_WIDGET,
         "YandexKit.RichText",
     }
 )
@@ -262,7 +262,6 @@ CHROME_WIDGETS = ("YandexKit.Header", "YandexKit.Footer")
 # looks at; nothing else marks a template as store chrome.
 CHROME_SLOT_BY_ALIAS = {"YandexKit.Header": "header", "YandexKit.Footer": "footer"}
 CHROME_WIDGET_BY_SLOT = {slot: widget for widget, slot in CHROME_SLOT_BY_ALIAS.items()}
-MYSTIQUE_WIDGET = "YandexKit.Mystique"
 HEADER_SEQUENCE = 1
 FOOTER_SEQUENCE = 9999
 SEQUENCE_BY_SLOT = {"header": HEADER_SEQUENCE, "footer": FOOTER_SEQUENCE}
@@ -1100,7 +1099,7 @@ def template_menu_paths(content: "dict[str, object]", template_id: object) -> "l
                 if path:
                     paths.append(path)
                 return
-            target = definitions.get(name) if reference.startswith("#/definitions/") else None
+            target = definitions.get(name) if reference.startswith(DEFINITION_REF_PREFIX) else None
             if isinstance(target, dict) and name not in seen:
                 walk(target, path, seen | {name})
         properties = node.get("properties")

@@ -11,7 +11,7 @@ Routes, projections, and exit codes: [./references/api.md](./references/api.md).
   client, no UI scraping, no browser automation, no alternate transport.
 - Never add a mutating code path without an explicit, per-operation `--confirm` gate.
   Dry runs and unconfirmed mutations must perform no token load and no network call.
-- The only write transport is the full-replace `PUT /constructor/content` behind
+- The content write transport is the compact full-replace `PUT /constructor` behind
   `content push`. No partial section write, no alternate write route.
   The push gates in `scripts/kitlib/write.py` run locally before confirmation, token,
   and network; never weaken or bypass a gate, and never write a body assembled outside
@@ -49,16 +49,21 @@ Routes, projections, and exit codes: [./references/api.md](./references/api.md).
 - Section templates live outside content versions: the write does not carry them and no
   version revert touches them. The push gate refusing a workspace with modified
   `section_templates` is a safety boundary — do not remove it. Markup previews go through
-  a new template plus a `template_id` rebind, never through editing a live template.
+  a temporary template plus a `template_id` rebind. A reviewed update then targets the original ID
+  with `base_updated_at`; shared fragments must be cloned for previews and are not versioned.
   `content templates-sync` (and `templates create --work`) only ever adds templates the
   snapshot lacks, to the working copy and the base alike, refreshing the base digest and
   never the base version; a known template that changed on the server is reported, never
-  replaced, and nothing edits one side alone.
+  replaced, and nothing edits one side alone. `templates create --work` validates with
+  the content snapshot's fragment catalog and recorded storefront address, supplementing
+  dependencies from `--fragments-file`. A conflicting storefront flag or environment
+  variable must fail locally before confirmation, token loading or network access.
 - `POST /constructor-api/migrate` may only ever be sent with strictly empty settings
   (`schema widget-version`). On real data migrate overwrites content with placeholders —
   never add a code path that sends live settings to it.
-- Template update/delete, media deletion, page attachment, and mass-destructive operations
-  are unavailable. Refuse them locally, without an API call.
+- Template/fragment deletion uses fixed routes and an explicit per-operation confirmation.
+  Preserve unused-vs-explicit-ID semantics, atomic failures, and historical-deletion warnings.
+  Media deletion and product/collection page attachment remain unavailable.
 - Pages have no endpoint of their own: they travel only inside the full-replace body.
   The page rules in `scripts/kitlib/pages.py` are of five kinds, named as in its module
   docstring and labelled where they are checked: server refusals mirrored (an unknown alias,
@@ -89,9 +94,30 @@ Routes, projections, and exit codes: [./references/api.md](./references/api.md).
   products or collections is a separate entity and stays out of this skill — but removing
   an alternative variant clears its assignments on the server, and no revert or
   no-publish write restores them, so `page remove` and the push plan keep saying so.
-- There is **no DELETE route** for section templates. Anything created against a live
-  contour must be recorded in artifacts and removed by hand through the B2B cabinet — say
-  so instead of implying cleanup happened.
+- Template deletion removes current and historical placements and template versions. Unused
+  templates are determined by the latest constructor, hidden sections included. Fragment unused
+  considers every saved template and transitive imports. Never silently force-delete a previously
+  unused ID, auto-retry a mutation, or claim a content revert restores deleted code. Fresh content
+  workspaces are required after template/fragment mutations. Dry runs stay completely offline.
+- Custom settings must resolve partials only against the template's direct `used_fragments`
+  and their transitive `imports`, selected by UUID, and native definitions against the store's
+  frontend schema. Unrelated fragment schemas or function names must not affect the check.
+  Content pull snapshots the bindings; editing and push dry-runs stay offline. A workspace
+  with fragments but missing bindings requires a fresh pull rather than guessed dependencies.
+  Structurally check the template and every selected fragment before validating settings,
+  including optional fields without values. Never replace a partial reference with an
+  unconstrained schema.
+  A fragment upsert is checked against its own import graph; it does not implicitly bind
+  that fragment to the template or make it available to unrelated upserts. Saved schema
+  strings remain readable/exportable for repair; strictly validate the resulting write.
+  Detect schema cycles that revisit the same value without progress; allow recursive
+  object schemas over finite values. Enforce string/array length bounds and array uniqueness;
+  reject unsupported constraints rather than silently accepting values.
+  Keep schema failures separate from inherited value drift: unresolved schemas always block
+  the checked edit and push, even if the base settings produce the same schema failure.
+  Inherited value drift is compared even for self-contained custom schemas without BFF.
+  Binding reads use at most four concurrent requests, preserve catalog order, and must all
+  succeed before a content pull writes any workspace files.
 - Creating a `SectionTemplate` does not attach it to a page and does not make it visible on
   the storefront. Never report a create as visible.
 - Upload only a local file path supplied by the user. Never fetch media from a URL.

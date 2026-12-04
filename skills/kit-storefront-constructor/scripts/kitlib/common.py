@@ -20,10 +20,13 @@ from typing import TextIO
 TOKEN_PREFIX = "yakit_"
 TOKEN_PATTERN = re.compile(TOKEN_PREFIX + r"[A-Za-z0-9._~-]+")
 REQUEST_TIMEOUT_SECONDS = 30
+MYSTIQUE_WIDGET = "YandexKit.Mystique"
+DEFINITION_REF_PREFIX = "#/definitions/"
+PARTIAL_DEFINITION_PREFIX = "partials/"
 SKILL_HEADER: str = "X-Skill"
 SKILL_NAME: str = "kit-storefront-constructor"
 # Дата публикации, `YYYY.MM.DD[.N]`.
-SKILL_VERSION: str = "2026.11.01"
+SKILL_VERSION: str = "2026.12.01"
 SKILL_VERSION_HEADER: str = "X-Skill-Version"
 SKILL_PROMPT_HEADER: str = "X-Skill-Prompt"
 SKILL_PROMPT_MAX_LENGTH = 1000

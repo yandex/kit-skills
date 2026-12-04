@@ -26,6 +26,7 @@ from pathlib import Path
 
 from kitlib import pages as pages_engine
 from kitlib.common import (
+    MYSTIQUE_WIDGET,
     UsageError,
     canonical_json,
     content_version_id,
@@ -37,7 +38,6 @@ from kitlib.common import (
 BASE_SUFFIX = ".base.json"
 MANIFEST_SUFFIX = ".manifest.json"
 COMPOSITE_SECTION_TYPES = {"parent", "child"}
-MYSTIQUE_WIDGET = "YandexKit.Mystique"
 # Gap left between content sections when a block has to be renumbered, so the next
 # insert finds a free integer instead of renumbering again.
 CONTENT_SEQUENCE_STEP = 10

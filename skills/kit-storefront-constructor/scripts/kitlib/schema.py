@@ -16,18 +16,44 @@ import os
 import re
 from pathlib import Path
 
-from kitlib.common import ApiError, UsageError, http_json, require_mapping
+from kitlib.common import DEFINITION_REF_PREFIX, ApiError, UsageError, http_json, require_mapping
 
 SCHEMA_ROUTE = "/constructor-api/schema"
 MIGRATE_ROUTE = "/constructor-api/migrate"
 MIGRATE_PROBE_KEY = "version-probe"
 DEFAULT_CACHE_DIR = Path.home() / ".yandex-kit-skills" / "cache"
-MYSTIQUE_WIDGET = "YandexKit.Mystique"
 
 # Keywords the validator enforces; every other keyword present in the live document is
 # either resolved structure (definitions/properties/items) or annotation (default, title,
 # description, examples) and carries no constraint semantics for instances.
-UNSUPPORTED_CONSTRAINT_KEYWORDS = ("oneOf", "allOf", "if", "then", "else", "patternProperties")
+UNSUPPORTED_CONSTRAINT_KEYWORDS = frozenset(
+    {
+        "oneOf",
+        "allOf",
+        "if",
+        "then",
+        "else",
+        "patternProperties",
+        "additionalItems",
+        "multipleOf",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "pattern",
+        "contains",
+        "minProperties",
+        "maxProperties",
+        "dependencies",
+        "propertyNames",
+        "dependentRequired",
+        "dependentSchemas",
+        "prefixItems",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "minContains",
+        "maxContains",
+    }
+)
+NON_NEGATIVE_INTEGER_CONSTRAINTS = ("minLength", "maxLength", "minItems", "maxItems")
 _STOREFRONT_HOST_PATTERN = re.compile(r"^[a-z0-9-]+\.yastore\.yandex\.ru$")
 _TYPE_CHECKS = {
     "object": lambda value: isinstance(value, dict),
@@ -109,7 +135,8 @@ def validate_schema_document(value: object) -> "dict[str, object]":
         require_mapping(section.get("schema"), f"BFF schema.sections[{index}].schema")
     global_settings = require_mapping(document.get("globalSettings"), "BFF schema.globalSettings")
     require_mapping(global_settings.get("schema"), "BFF schema.globalSettings.schema")
-    unsupported = _find_unsupported_keywords(document)
+    schemas = list(definitions.values()) + [item["schema"] for item in sections] + [global_settings["schema"]]
+    unsupported = set().union(*(_find_unsupported_keywords(node) for node in schemas))
     if unsupported:
         raise UsageError(
             "BFF schema uses constraint keywords this client does not implement: "
@@ -119,15 +146,34 @@ def validate_schema_document(value: object) -> "dict[str, object]":
 
 
 def _find_unsupported_keywords(node: object) -> "set[str]":
-    found: "set[str]" = set()
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if key in UNSUPPORTED_CONSTRAINT_KEYWORDS:
-                found.add(key)
-            found.update(_find_unsupported_keywords(value))
-    elif isinstance(node, list):
-        for item in node:
+    """Inspect schema nodes, not property names, examples or editor annotations."""
+    if not isinstance(node, dict):
+        return set()
+    found = set(node).intersection(UNSUPPORTED_CONSTRAINT_KEYWORDS)
+    for key in ("definitions", "$defs", "properties", "patternProperties", "dependentSchemas"):
+        children = node.get(key)
+        if isinstance(children, dict):
+            for child in children.values():
+                found.update(_find_unsupported_keywords(child))
+    for key in (
+        "items",
+        "additionalProperties",
+        "additionalItems",
+        "not",
+        "contains",
+        "propertyNames",
+        "if",
+        "then",
+        "else",
+    ):
+        child = node.get(key)
+        for item in child if isinstance(child, list) else [child]:
             found.update(_find_unsupported_keywords(item))
+    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
+        children = node.get(key)
+        if isinstance(children, list):
+            for child in children:
+                found.update(_find_unsupported_keywords(child))
     return found
 
 
@@ -230,9 +276,9 @@ def resolve_node(
         if reference in seen:
             raise UsageError(f"BFF schema contains a $ref cycle at {reference}.")
         seen.add(reference)
-        if not reference.startswith("#/definitions/"):
+        if not reference.startswith(DEFINITION_REF_PREFIX):
             raise UsageError(f"Unsupported $ref target: {reference}.")
-        ref_name = reference[len("#/definitions/") :]
+        ref_name = reference[len(DEFINITION_REF_PREFIX) :]
         if ref_name not in definitions:
             raise MissingDefinition(ref_name)
         node = definitions[ref_name]
@@ -262,7 +308,7 @@ def resolve_annotated(
         siblings = {key: value for key, value in current.items() if key != "$ref"}
         if siblings:
             overlays.append(siblings)
-        current = definitions[str(current["$ref"])[len("#/definitions/") :]]
+        current = definitions[str(current["$ref"])[len(DEFINITION_REF_PREFIX) :]]
     if not overlays or not isinstance(resolved, dict):
         return resolved, ref_name
     merged = dict(resolved)
@@ -290,7 +336,32 @@ def theme_schema(document: "dict[str, object]") -> "dict[str, object]":
     return require_mapping(global_settings.get("schema"), "BFF schema.globalSettings.schema")
 
 
+class NonProductiveRecursion(UsageError):
+    """A schema cycle revisits the same value without making progress."""
+
+
 # --- validator -------------------------------------------------------------------------
+
+
+def check_constraint_shapes(node: "dict[str, object]") -> None:
+    for keyword in NON_NEGATIVE_INTEGER_CONSTRAINTS:
+        if keyword in node and (type(node[keyword]) is not int or node[keyword] < 0):
+            raise UsageError(f"Schema.{keyword} must be a non-negative integer.")
+    if "uniqueItems" in node and type(node["uniqueItems"]) is not bool:
+        raise UsageError("Schema.uniqueItems must be a boolean.")
+
+
+def _json_value_key(value: object) -> object:
+    """Hashable JSON equality: object order is irrelevant; booleans differ from numbers."""
+    if isinstance(value, dict):
+        return ("object", frozenset((key, _json_value_key(item)) for key, item in value.items()))
+    if isinstance(value, list):
+        return ("array", tuple(_json_value_key(item) for item in value))
+    if isinstance(value, bool):
+        return ("boolean", value)
+    if isinstance(value, (int, float)):
+        return ("number", value)
+    return (type(value).__name__, value)
 
 
 def validate_instance(
@@ -298,6 +369,8 @@ def validate_instance(
     schema: object,
     definitions: "dict[str, object]",
     path: str = "$",
+    *,
+    _active: "set[tuple[int, int]] | None" = None,
 ) -> "list[str]":
     """Validate one instance against the measured draft-07 subset; return error strings."""
     if isinstance(schema, bool):
@@ -310,6 +383,22 @@ def validate_instance(
     if not isinstance(schema, dict):
         return [f"{path}: schema node must be an object"]
 
+    unsupported = set(schema).intersection(UNSUPPORTED_CONSTRAINT_KEYWORDS)
+    if unsupported:
+        raise UsageError(f"Unsupported schema constraints: {', '.join(sorted(unsupported))}.")
+    check_constraint_shapes(schema)
+    active = _active if _active is not None else set()
+    key = (id(schema), id(instance))
+    if key in active:
+        raise NonProductiveRecursion(f"Schema recurses without consuming a value at {path}.")
+    active.add(key)
+    try:
+        return _validate_instance_node(instance, schema, definitions, path, active)
+    finally:
+        active.remove(key)
+
+
+def _validate_instance_node(instance, schema, definitions, path, active) -> "list[str]":
     errors: "list[str]" = []
 
     if "const" in schema and instance != schema["const"]:
@@ -335,6 +424,18 @@ def validate_instance(
         if isinstance(maximum, (int, float)) and instance > maximum:
             errors.append(f"{path}: {instance} is above maximum {maximum}")
 
+    if isinstance(instance, (str, list)):
+        lower, upper = ("minLength", "maxLength") if isinstance(instance, str) else ("minItems", "maxItems")
+        for keyword, violates in (
+            (lower, lambda bound: len(instance) < bound),
+            (upper, lambda bound: len(instance) > bound),
+        ):
+            if keyword in schema and violates(schema[keyword]):
+                errors.append(f"{path}: length {len(instance)} violates {keyword} {schema[keyword]}")
+        if isinstance(instance, list) and schema.get("uniqueItems"):
+            if len({_json_value_key(item) for item in instance}) != len(instance):
+                errors.append(f"{path}: array items must be unique")
+
     if isinstance(instance, dict):
         properties = schema.get("properties")
         properties = properties if isinstance(properties, dict) else {}
@@ -343,30 +444,40 @@ def validate_instance(
                 errors.append(f"{path}: missing required property {name!r}")
         for name, value in instance.items():
             if name in properties:
-                errors.extend(validate_instance(value, properties[name], definitions, f"{path}.{name}"))
+                errors.extend(validate_instance(value, properties[name], definitions, f"{path}.{name}", _active=active))
             elif "additionalProperties" in schema:
                 additional = schema["additionalProperties"]
                 if additional is False:
                     errors.append(f"{path}: additional property {name!r} is not allowed")
                 elif additional is not True:
-                    errors.extend(validate_instance(value, additional, definitions, f"{path}.{name}"))
+                    errors.extend(validate_instance(value, additional, definitions, f"{path}.{name}", _active=active))
 
     if isinstance(instance, list) and "items" in schema:
         for index, item in enumerate(instance):
-            errors.extend(validate_instance(item, schema["items"], definitions, f"{path}[{index}]"))
+            errors.extend(validate_instance(item, schema["items"], definitions, f"{path}[{index}]", _active=active))
 
     if "anyOf" in schema:
         branches = schema["anyOf"]
         if isinstance(branches, list):
-            branch_errors = [
-                validate_instance(instance, branch, definitions, path) for branch in branches
-            ]
-            if not any(not failed for failed in branch_errors):
+            branch_errors = []
+            recursive_error = None
+            for branch in branches:
+                try:
+                    failed = validate_instance(instance, branch, definitions, path, _active=active)
+                except NonProductiveRecursion as error:
+                    recursive_error = error
+                    continue
+                if not failed:
+                    break
+                branch_errors.append(failed)
+            else:
+                if recursive_error is not None:
+                    raise recursive_error
                 shortest = min(branch_errors, key=len) if branch_errors else []
                 detail = shortest[0] if shortest else "no anyOf branch matched"
                 errors.append(f"{path}: no anyOf branch matched ({detail})")
 
-    if "not" in schema and not validate_instance(instance, schema["not"], definitions, path):
+    if "not" in schema and not validate_instance(instance, schema["not"], definitions, path, _active=active):
         errors.append(f"{path}: value matches a forbidden 'not' schema")
 
     return errors
@@ -392,7 +503,7 @@ def _default_candidates(node: object, definitions: "dict[str, object]") -> "list
         reference = current.get("$ref")
         if not isinstance(reference, str):
             break
-        current = definitions[reference[len("#/definitions/") :]]
+        current = definitions[reference[len(DEFINITION_REF_PREFIX) :]]
     return candidates
 
 

@@ -41,27 +41,27 @@ For history: `versions list` (newest ten after local sort), then `versions conte
 2. `section show --id UUID` → current settings and schema source; for a composite section note that all copies change together.
 3. Schema: native → `schema fetch` + `schema widget --name W`; custom → `templates show --id template_id`.
 4. `content pull --out work.json`.
-5. Write the new settings JSON to a file; `section set --work work.json --id UUID --settings-file s.json`. Validation blocks only errors your edit introduces; existing drift in live data does not block.
+5. Write the new settings JSON to a file; `section set --work work.json --id UUID --settings-file s.json`. Validation checks the template's bound fragments and transitive imports; unrelated fragments do not participate. The template and each bound fragment are structurally checked even in optional fields absent from settings. Existing value drift does not block an independent edit, even for a self-contained custom schema without BFF, but unresolved or invalid schemas do. The validator enforces string/array length bounds and array uniqueness, rejects unsupported constraints and reports nonproductive schema recursion without crashing. Cache the store's frontend schema when those schemas reference editor models, including unused optional fields. Pull into a new workspace if the binding metadata or dependency code is missing; settings edits and push dry-runs do not fetch dependencies.
 6. `content diff --work work.json` → verify the diff is exactly the intended change.
 7. `content push --work work.json --commit-message "..." --dry-run` → show the plan to the user.
 8. Only after explicit confirmation: `content push ... --confirm`. Report the new version id.
 
 ## Changing a published custom section's markup
 
-The markup of a custom section lives in its template, and a live template must never be
-edited: the storefront inlines its current text into every content version, so editing it
-rewrites the past as well. The section moves to a new template instead.
+Templates and shared fragments are live outside content versions. Preview changes on temporary IDs, then apply the reviewed code to the original template ID so its history stays together.
 
-1. `templates export --id OLD --out DIR` → the current html/css/schema and `template.js` (0 bytes when the template has no script), and `section show --id UUID` → the values the live section actually holds.
-2. Build the new template (`kit-custom-sections` does this and lints it offline), carrying the old `script` over into the create file unless the change is meant to drop it, then `templates create --work work.json --confirm` (with a workspace from `content pull`).
-3. If the template was created without `--work`, run `content templates-sync --work work.json`: a template created after the pull is not in the snapshot, and the rebind would be refused. Do not pull again for this — it throws away the edits already in the workspace.
-4. Write the settings for the new template to a file, mapping the old values onto it by hand. Anything the new schema has no place for is data you are dropping: say so and get a decision, never drop it silently.
-5. `section set --work work.json --id UUID --template-id NEW --settings-file s.json` → the section moves on every page it appears on, and the settings are validated against the new template rather than the old one.
-6. `content push --work work.json --commit-message "..." --no-publish --confirm` → a stored proposal the storefront does not serve. Have the user look at it in the cabinet's constructor history (you cannot render it; `versions content --id N` is your offline check).
-7. Only then publish for real with a plain `content push ... --confirm`.
+1. `templates pull --id OLD --work template-work.json`, `templates export --id OLD --out DIR`, and `section show --id UUID`. Keep the old script and the settings of every consumer. Run `schema fetch` for the store and the ordinary `section.py lint DIR [--json]` from `kit-custom-sections`. Lint checks template files only: manually compare every consumer's settings with the edited schema (types, required/removed fields, defaults and dependencies). The constructor validates the proposed settings when binding the temporary template through `section set --settings-file`.
+2. Build a temporary template with the proposed code. When changing a shared fragment, clone it and any changed import chain under new IDs/function names; modifying a live shared fragment would affect the storefront before review. Create the temporary template after a dry-run and explicit confirmation. With `--work work.json`, a template without fragment mutations uses the snapshot's dependency catalog and recorded storefront schema without repeating `--fragments-file` or `--bff-url`, and is added when its dependencies are already in that snapshot; otherwise pull a new content workspace after creation.
+3. Rebind the section to the temporary template with `section set --template-id TEMP --settings-file s.json`. Keep every populated setting or explicitly agree to its removal; missing keys may pick up the new schema's defaults. Push with `--no-publish --confirm` after showing the plan.
+4. Have the user inspect the proposal in the cabinet on desktop and phone. A proposal does not preview an in-place template/fragment update: only the temporary IDs keep the live code unchanged.
+5. After review, edit only `request` in `template-work.json` to carry the approved original-template code and its direct `used_fragments` / `fragments_diff`. Show `templates update --work template-work.json --dry-run`; then, with confirmation, update the original ID. The server checks its pulled `updated_at` atomically; on 409 pull again and reconcile without retrying the write. Shared fragments have no version history, and this timestamp guards only the template, so reread and review other consumers before changing a shared fragment.
+6. **Check compatibility before step 5:** all currently stored settings of the original template and every consumer of changed shared fragments must work with the new schema/code. Template update and content push are separate transactions. If they require incompatible settings, do not claim atomic migration: retain the temporary template for the published content and agree on a staged migration instead.
+7. Pull content into a new workspace, bind the reviewed section to the original ID with the approved settings, diff and publish after confirmation. Never reuse the pre-update template snapshot. This final content uses the original template, not the temporary ID.
+8. Reread `templates unused`; if TEMP is unused in the latest constructor, explain that deleting it removes its template history and references in the preview versions too. Delete only after explicit consent (`templates delete --id TEMP --dry-run`, then `--confirm`). If it is now used, stop and inspect before deletion. Reread fragment unused separately and clean temporary fragments with their own confirmation. Pull fresh content before further writes.
 
-Step 6 is not optional here. There is no way to load an old version back into a workspace,
-so an unwanted rebind cannot be undone by rolling back — the proposal is the only rehearsal.
+Saved malformed schema strings can still be shown, exported and pulled. Repair the template or fragment in the request before validating the resulting dependency graph; an unrelated malformed fragment does not prevent repairing this template. Upserts are checked against their own imports and do not implicitly bind to the template.
+
+For a direct code-only correction already reviewed elsewhere, the same-ID pull → edit request → dry-run → confirm update flow is sufficient once all consumers are compatible. No API in this client renders the storefront or guarantees JavaScript behavior.
 
 ## Adding a section
 
@@ -77,7 +77,7 @@ The header and footer are slots: one composite section per store, copied onto ev
 
 1. `section show --id <header section id>` → the current header settings and `menu_ids` (`main`, `additional`). Those ids are the menus the header points at now; `menu list` shows every menu of the store and `menu show --id` reads one. Take the ids from `menu_ids`, not from the raw settings — the main menu id sits at `modules.main.menu.menu` today, but older settings keep a plain string at `modules.main.menu` and some are wrapped in `menu` several times over; `menu_ids` reads through all of them. A field that wants a menu id gets the string, never the object. When the slot already holds a template, `menu_ids` lists that template's `MenuId` fields by setting path.
 2. Build the markup with `kit-custom-sections` in slot mode (`--slot header --confirm-slot`), which writes the matching alias into its create file; a regular section file without an alias also works. Do not add the alias to a create file by hand.
-3. `templates create --file header.json --chrome-slot header --dry-run`: the flag sets `"alias": "YandexKit.Header"` in the body. Show the user the plan **including `store_wide_warning`**, in their language. Only after they confirm that store-wide change: the same command with `--confirm`. Record the template id — there is no delete.
+3. `templates create --file header.json --chrome-slot header --dry-run`: the flag sets `"alias": "YandexKit.Header"` in the body. Show the user the plan **including `store_wide_warning`**, in their language. Only after they confirm that store-wide change: the same command with `--confirm`. Record the template id and its dependencies; deleting it also removes historical placements.
 4. Switch the slot to the new template in the workspace: `section set --work work.json --id <header section id> --widget YandexKit.Mystique --template-id NEW --settings-file s.json` (the template must already be in the snapshot — `templates create --work`, or `content templates-sync`). Every page copy switches; show the `store_wide_warning`. Then `content push --no-publish --confirm` and let the user look at the proposal before a plain push publishes it. The cabinet's «Заменить» does the same switch by hand.
 5. Afterwards the workspace already holds the switched slot, so no new `content pull` is needed (pull again only when the switch was made in the cabinet with «Заменить»): `section show` on the slot reports `chrome_slot: header`; settings edits go through `section set --id SLOT --settings-file`; a newer version of the markup is another `templates create --chrome-slot header` followed by `section set --id SLOT --template-id NEW --settings-file s.json`, then `content push --no-publish` for review, as with any rebind. `page add` copies the custom header onto new pages.
 
@@ -124,7 +124,7 @@ When the user wants the edit **saved but not shown** on the storefront:
 
 **Exit 4 means the edit went LIVE.** An old server ignores `activate: false` and publishes; the client detects the missing `active_version_id` and says «правка опубликована, режим предпросмотра не поддержан этим стендом». Tell the user immediately that the change is visible on the storefront, and offer to restore the previous content with a new confirmed write; do not retry the preview until the stand is updated.
 
-**Boundary:** the mode rolls back only what lives in the content version (section settings, composition, `template_id`, global settings). Global templates are outside it — previewing a custom section's markup change means creating a **new** template and switching `template_id` in the proposal, never editing the live template. The push gate refuses a workspace with modified `section_templates`.
+**Boundary:** the mode rolls back only what lives in the content version (section settings, composition, `template_id`, global settings). Global templates are outside it — previewing a custom section's markup change means creating a **new** template and switching `template_id` in the proposal, keeping the live template unchanged until review. After review use the same-ID update flow above. The push gate refuses a workspace with modified `section_templates`.
 
 ## Theme and global settings
 
@@ -138,7 +138,7 @@ When the user wants the edit **saved but not shown** on the storefront:
 4. After explicit confirmation: `templates create --file section.json --confirm` (`--work work.json` adds it to the workspace at once), then verify the UUID via `templates list`.
 5. The template is not on the storefront yet: attach it with `section add --widget YandexKit.Mystique --template-id` and push.
 
-Never retry a create automatically after an ambiguous transport outcome — that can duplicate a template. There is no template DELETE; record live-created IDs for manual cleanup through the B2B cabinet.
+Never retry a create automatically after an ambiguous transport outcome — that can duplicate a template. Record the created IDs; cleanup uses a usage reread and a separately confirmed template/fragment deletion, including consent to historical effects.
 
 ## Media upload
 

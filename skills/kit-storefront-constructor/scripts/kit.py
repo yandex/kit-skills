@@ -20,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Sequence, TextIO
 
@@ -27,14 +28,19 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
+from kitlib import compact as compact_engine  # noqa: E402
 from kitlib import menu as menu_engine  # noqa: E402
 from kitlib import pages as pages_engine  # noqa: E402
 from kitlib import schema as schema_engine  # noqa: E402
 from kitlib import selfupdate  # noqa: E402
+from kitlib import templates as template_engine  # noqa: E402
 from kitlib import tokenweb  # noqa: E402
 from kitlib import workspace as workspace_engine  # noqa: E402
 from kitlib import write as write_engine  # noqa: E402
 from kitlib.common import (  # noqa: E402
+    DEFINITION_REF_PREFIX,
+    MYSTIQUE_WIDGET,
+    REQUEST_TIMEOUT_SECONDS,
     ApiError,
     TOKEN_PATTERN,
     TOKEN_PREFIX,
@@ -54,7 +60,6 @@ from kitlib.common import (  # noqa: E402
 DEFAULT_BASE_URL = "https://api.kit.yandex.net/api/experimental/v1"
 DEFAULT_TOKEN_FILE = Path.home() / ".yandex-kit-skills" / "kit_api.token"
 DEFAULT_VERSION_LIMIT = 10
-REQUEST_TIMEOUT_SECONDS = 30
 # Skill identification headers (`X-Skill`, `X-Skill-Prompt`, `X-Skill-Session`,
 # `X-Skill-Model`, `X-Skill-Harness`, `X-Skill-OS`) and the prompt truncation
 # limit live in kitlib.common: the storefront transport there tags its own
@@ -82,6 +87,9 @@ FONT_MIME_TYPES = {
     ".woff": "font/woff",
     ".woff2": "font/woff2",
 }
+TEMPLATE_BINDING_WORKERS = 4
+TEMPLATES_ROUTE = "/section-templates"
+FRAGMENTS_ROUTE = "/section-template-fragments"
 TEMPLATE_CREATE_FIELDS = {
     "alias",
     "commit_message",
@@ -90,6 +98,8 @@ TEMPLATE_CREATE_FIELDS = {
     "json_schema",
     "script",
     "title",
+    "fragments_diff",
+    "used_fragments",
 }
 TEMPLATE_REQUIRED_FIELDS = {
     "css",
@@ -243,10 +253,7 @@ def _token_override_warning() -> str | None:
             "а не тот, что вы введёте здесь."
         )
     if os.environ.get("KIT_TOKEN_FILE", "").strip():
-        return (
-            "Ассистент настроен брать токен из другого файла — введённый здесь токен "
-            "использоваться не будет."
-        )
+        return "Ассистент настроен брать токен из другого файла — введённый здесь токен " "использоваться не будет."
     return None
 
 
@@ -459,6 +466,13 @@ def parse_uuid(value: str) -> str:
         raise argparse.ArgumentTypeError("id must be a valid UUID") from None
 
 
+def parse_uuid_list(value: str) -> list[str]:
+    try:
+        return template_engine.ids(value.split(","), nonempty=True)
+    except UsageError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
 def parse_positive_limit(value: str) -> int:
     """Parse a positive local result limit."""
     if not value.isdecimal() or int(value) < 1:
@@ -549,15 +563,17 @@ def _require_string(
     return value
 
 
-def validate_template_create(value: object) -> dict[str, object]:
+def validate_template_create(value: object, *, update: bool = False) -> dict[str, object]:
     """Validate and normalize a section-template create request."""
-    request = require_mapping(value, "Section template request")
+    request = dict(require_mapping(value, "Section template request"))
     unsupported = sorted(request.keys() - TEMPLATE_CREATE_FIELDS)
     if unsupported:
         raise UsageError(f"Section template request has unsupported fields: {', '.join(unsupported)}.")
 
     for field in ("title", "html", "css", "commit_message"):
-        _require_string(request, field, "Section template request", non_empty=True)
+        _require_string(
+            request, field, "Section template request", non_empty=not update or field in ("title", "commit_message")
+        )
     schema = _require_string(request, "json_schema", "Section template request")
     try:
         decoded_schema = json.loads(schema)
@@ -568,6 +584,12 @@ def validate_template_create(value: object) -> dict[str, object]:
         ) from None
     if not isinstance(decoded_schema, dict):
         raise UsageError("Section template request.json_schema must decode to a JSON object.")
+    if "used_fragments" in request:
+        request["used_fragments"] = template_engine.ids(request["used_fragments"], "used_fragments")
+    if "fragments_diff" in request:
+        request["fragments_diff"] = template_engine.validate_diff(request["fragments_diff"])
+    if update and "script" not in request:
+        raise UsageError("Template update requires script; use an empty string to deliberately remove JavaScript.")
     if "script" in request and not isinstance(request["script"], str):
         raise UsageError("Section template request.script must be a string when provided.")
     if "alias" in request:
@@ -637,7 +659,7 @@ def _validate_section_template(value: object, label: str) -> dict[str, object]:
     Unknown fields are tolerated on purpose. The template contract grows, and a
     validator demanding «no extra fields» turns a server rollout into a failure after
     a successful create: the template exists, the client reports an error, and a retry
-    duplicates it, because there is no DELETE.
+    may create an unwanted duplicate on retry.
     """
     template = require_mapping(value, label)
     required_fields = TEMPLATE_REQUIRED_FIELDS | {"id", "created_at", "updated_at"}
@@ -650,11 +672,7 @@ def _validate_section_template(value: object, label: str) -> dict[str, object]:
         raise UsageError(f"{label}.id must be a UUID.") from None
     for field in ("title", "html", "css", "created_at", "updated_at"):
         _require_string(template, field, label)
-    schema = _require_string(template, "json_schema", label)
-    try:
-        json.loads(schema)
-    except json.JSONDecodeError as error:
-        raise UsageError(f"{label}.json_schema must contain valid JSON: {error.msg}.") from None
+    _require_string(template, "json_schema", label)
     for field in ("alias", "script"):
         if field in template and not isinstance(template[field], str):
             raise UsageError(f"{label}.{field} must be a string when provided.")
@@ -674,6 +692,7 @@ def validate_section_template_list(value: object) -> list[dict[str, object]]:
 def validate_created_section_template(value: object) -> dict[str, object]:
     """Validate the flat 201 response returned after template creation."""
     template = _validate_section_template(value, "Created section template")
+    template_engine.decode_schema(template["json_schema"], "Created section template")
     version = require_mapping(template.get("version"), "Created section template.version")
     missing_version_fields = TEMPLATE_VERSION_FIELDS - version.keys()
     if missing_version_fields:
@@ -856,11 +875,7 @@ def project_page(page: dict[str, object], content: dict[str, object] | None = No
         "pattern": page.get("pattern"),
         "status": _required(page, "status", str, "Page"),
         # The three SEO fields a write carries; robots/social meta stay server-side.
-        "meta": (
-            {field: meta.get(field) for field in pages_engine.META_FIELDS}
-            if isinstance(meta, dict)
-            else None
-        ),
+        "meta": ({field: meta.get(field) for field in pages_engine.META_FIELDS} if isinstance(meta, dict) else None),
         # The storefront prints as H1 the first section title that is not a link (a page
         # block such as the product or the listing outranks them), never meta.seo_h1; this
         # names that section by the same rule (best effort, from settings and templates).
@@ -986,8 +1001,8 @@ def run_env(args: argparse.Namespace) -> int:
 
 
 def _read_content(args: argparse.Namespace) -> dict[str, object]:
-    result = _request_for_args(args, "GET", "/constructor/content")
-    return validate_content(result, "Constructor content")
+    result = _request_for_args(args, "GET", "/constructor/versions/latest")
+    return compact_engine.expand(result)
 
 
 def run_versions_list(args: argparse.Namespace) -> int:
@@ -999,7 +1014,7 @@ def run_versions_list(args: argparse.Namespace) -> int:
 
 
 def run_version_content(args: argparse.Namespace) -> int:
-    result = _request_for_args(args, "GET", f"/constructor/versions/{args.id}/content")
+    result = _request_for_args(args, "GET", f"/constructor/versions/{args.id}")
     emit_json(result)
     return EXIT_OK
 
@@ -1028,15 +1043,17 @@ def run_page_show(args: argparse.Namespace) -> int:
 
 
 def run_templates_list(args: argparse.Namespace) -> int:
-    result = _request_for_args(args, "GET", "/section-templates")
+    result = _request_for_args(args, "GET", TEMPLATES_ROUTE)
     emit_json(project_templates(validate_section_templates_response(result)))
     return EXIT_OK
 
 
 def run_template_show(args: argparse.Namespace) -> int:
-    result = _request_for_args(args, "GET", "/section-templates")
-    templates = validate_section_templates_response(result)
-    emit_json(select_template(templates, args.id))
+    details = _template_details(_request_for_args(args, "GET", f"{TEMPLATES_ROUTE}/{args.id}"))
+    projected = select_template([details], args.id)
+    projected.update({key: details[key] for key in ("updated_at", "used_fragments", "version") if key in details})
+    projected["fragments"] = [_fragment_projection(item) for item in details["fragments"]]
+    emit_json(projected)
     return EXIT_OK
 
 
@@ -1044,7 +1061,7 @@ def run_template_preview(args: argparse.Namespace) -> int:
     result = _request_for_args(
         args,
         "GET",
-        "/constructor/content/template",
+        "/constructor/template",
         query={"template_id": args.template_id},
     )
     emit_json(result)
@@ -1058,16 +1075,13 @@ def chrome_slot_warning(slot: str) -> str:
         f"STORE-WIDE {slot.upper()}: this template carries alias {alias}. Placed into the {slot} "
         f"slot, it becomes the {slot} of EVERY page of the storefront, including pages the server "
         "adds on its own later. Creating it changes "
-        "nothing on the storefront yet: a template renders nowhere until it is placed. It cannot "
-        "be edited or deleted through this API afterwards — every correction is one more template. "
+        "nothing on the storefront yet: a template renders nowhere until it is placed. Updating it affects every consumer immediately; deletion removes historical placements. "
         f"Placing it into the {slot} slot is a separate step; see «Custom header or footer» in "
         "SKILL.md before promising the user anything about the storefront."
     )
 
 
-def _apply_chrome_slot(
-    request: dict[str, object], requested_slot: str | None
-) -> tuple[dict[str, object], str | None]:
+def _apply_chrome_slot(request: dict[str, object], requested_slot: str | None) -> tuple[dict[str, object], str | None]:
     """Turn --chrome-slot into the template alias; the flag is the stated intent.
 
     The flag sets the slot's alias in the body, so a regular section file without an
@@ -1124,8 +1138,8 @@ def schema_fields(schema: object, limit: int = MAX_PLAN_SCHEMA_FIELDS) -> list[d
         if len(fields) >= limit or not isinstance(node, dict):
             return
         reference = node.get("$ref")
-        if isinstance(reference, str) and reference.startswith("#/definitions/"):
-            name = reference[len("#/definitions/") :]
+        if isinstance(reference, str) and reference.startswith(DEFINITION_REF_PREFIX):
+            name = reference[len(DEFINITION_REF_PREFIX) :]
             target = definitions.get(name)
             if isinstance(target, dict) and name not in seen and isinstance(target.get("properties"), dict):
                 walk(target, path, seen | {name})
@@ -1152,9 +1166,7 @@ def schema_fields(schema: object, limit: int = MAX_PLAN_SCHEMA_FIELDS) -> list[d
     return fields
 
 
-def template_create_plan(
-    request: dict[str, object], slot: str | None, *, show_body: bool = False
-) -> dict[str, object]:
+def template_create_plan(request: dict[str, object], slot: str | None, *, show_body: bool = False) -> dict[str, object]:
     """The compact create plan a person confirms: sizes, digest, fields — not the source.
 
     The full body runs to tens of kilobytes for a rich section, and a preview that long
@@ -1162,7 +1174,7 @@ def template_create_plan(
     """
     decoded = json.loads(str(request["json_schema"]))
     plan: dict[str, object] = {
-        "operation": "POST /section-templates",
+        "operation": f"POST {TEMPLATES_ROUTE}",
         "title": request.get("title"),
         "alias": request.get("alias"),
         "html_bytes": _utf8_bytes(request.get("html")),
@@ -1177,6 +1189,16 @@ def template_create_plan(
     }
     if len(plan["schema_fields"]) >= MAX_PLAN_SCHEMA_FIELDS:  # type: ignore[arg-type]
         plan["schema_fields_truncated"] = True
+    plan["used_fragments"] = request.get("used_fragments", [])
+    diff = request.get("fragments_diff", {})
+    plan["fragments_diff"] = {
+        key: [item["id"] for item in diff.get(key, [])] for key in template_engine.UPSERT_OPERATIONS
+    }
+    plan["fragments_diff"][template_engine.DELETE] = diff.get(template_engine.DELETE, [])
+    if diff.get(template_engine.UPDATE) or diff.get(template_engine.DELETE):
+        plan["shared_fragments_warning"] = (
+            "Shared fragments change for every consumer immediately and have no version history."
+        )
     if slot is not None:
         plan["chrome_slot"] = slot
         plan["store_wide_warning"] = chrome_slot_warning(slot)
@@ -1193,12 +1215,24 @@ def template_create_plan(
 def run_templates_create(args: argparse.Namespace) -> int:
     request = load_template_create(Path(args.file).expanduser())
     request, slot = _apply_chrome_slot(request, getattr(args, "chrome_slot", None))
-    plan = template_create_plan(request, slot, show_body=bool(getattr(args, "show_body", False)))
-    # Loaded before anything is sent: a broken workspace must not turn into a template
-    # that exists on the server but never reached the snapshot.
+    # Resolve the workspace before validation: its dependency catalog and storefront
+    # schema belong to the same snapshot that will receive the created template.
     work = getattr(args, "work", None)
     workspace = workspace_engine.load_workspace(Path(work).expanduser()) if work else None
+    if workspace is not None and any(request.get("fragments_diff", {}).values()):
+        raise UsageError("Create with fragments_diff requires a fresh content pull afterwards; omit --work.")
+    existing = _local_fragments(args)
     if workspace is not None:
+        merged = {item["id"]: item for item in workspace.base["section_template_fragments"]}
+        merged.update({item["id"]: item for item in existing})
+        # Unrelated schemas from the store-wide catalog must not affect this template.
+        existing = template_engine.reachable_fragments(request.get("used_fragments", []), list(merged.values()))
+    _validate_template_request(args, request, existing, workspace=workspace)
+    plan = template_create_plan(request, slot, show_body=bool(getattr(args, "show_body", False)))
+    if workspace is not None:
+        template_engine.reachable_fragments(
+            request.get("used_fragments", []), workspace.base["section_template_fragments"]
+        )
         plan["workspace"] = str(workspace.work_path)
     if args.dry_run or not args.confirm:
         emit_json(plan)
@@ -1210,11 +1244,12 @@ def run_templates_create(args: argparse.Namespace) -> int:
         )
         return EXIT_REFUSED
 
+    _check_request_limits(args, request, create=True)
     result = validate_created_section_template(
         _request_for_args(
             args,
             "POST",
-            "/section-templates",
+            TEMPLATES_ROUTE,
             body=request,
         )
     )
@@ -1223,11 +1258,12 @@ def run_templates_create(args: argparse.Namespace) -> int:
         # The create already happened; a workspace problem now is reported, not raised,
         # so the new id is never lost from the output.
         try:
-            projected["workspace_sync"] = workspace_engine.sync_section_templates(workspace, [result])
+            projected["workspace_sync"] = workspace_engine.sync_section_templates(
+                workspace, [{**result, "used_fragments": request.get("used_fragments", [])}]
+            )
         except (UsageError, OSError) as error:
             projected["workspace_sync_error"] = (
-                f"{error} The template exists on the server; add it later with "
-                "'content templates-sync --work WORK'."
+                f"{error} The template exists on the server; add it later with " "'content templates-sync --work WORK'."
             )
     # One JSON document on stdout: what was confirmed and what the server made of it.
     # The echo of html/css/script adds nothing to the plan.
@@ -1238,8 +1274,254 @@ def run_templates_create(args: argparse.Namespace) -> int:
 def run_content_templates_sync(args: argparse.Namespace) -> int:
     """Bring templates created after the pull into the workspace without losing its edits."""
     workspace = workspace_engine.load_workspace(_work_path(args))
-    templates = validate_section_template_list(_request_for_args(args, "GET", "/section-templates"))
+    templates = validate_section_template_list(_request_for_args(args, "GET", TEMPLATES_ROUTE))
+    known = {item["id"] for item in workspace.base["section_templates"]}
+    added = _templates_with_fragment_bindings(args, [item for item in templates if item["id"] not in known])
+    by_id = {item["id"]: item for item in added}
+    templates = [by_id.get(item["id"], item) for item in templates]
+    for template in templates:
+        if template["id"] not in known:
+            template_engine.reachable_fragments(
+                template["used_fragments"], workspace.base["section_template_fragments"]
+            )
     emit_json(workspace_engine.sync_section_templates(workspace, templates))
+    return EXIT_OK
+
+
+# --- template and fragment lifecycle ------------------------------------------------
+
+
+def _load_json_file(raw_path: str, label: str) -> object:
+    try:
+        return json.loads(Path(raw_path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise UsageError(f"Cannot read {label}: {redact_secrets(str(error))}") from None
+
+
+def _template_details(value: object) -> dict[str, object]:
+    template = _validate_section_template(value, "Section template")
+    template_engine.ids(template.get("used_fragments"), "Template.used_fragments")
+    template_engine.fragments(template.get("fragments"))
+    return template
+
+
+def _template_with_fragment_bindings(args: argparse.Namespace, template: dict[str, object]) -> dict[str, object]:
+    details = require_mapping(
+        _request_for_args(args, "GET", f"{TEMPLATES_ROUTE}/{template['id']}"), "Template dependencies"
+    )
+    if details.get("id") != template["id"] or details.get("updated_at") != template["updated_at"]:
+        raise UsageError("Template changed while reading its dependencies; run the read command again.")
+    return {**template, "used_fragments": template_engine.ids(details.get("used_fragments"), "Template.used_fragments")}
+
+
+def _templates_with_fragment_bindings(args, templates):
+    """Fetch bounded concurrent reads while retaining catalog order and atomic local output."""
+    if len(templates) < 2:
+        return [_template_with_fragment_bindings(args, item) for item in templates]
+    result = list(templates)
+    with ThreadPoolExecutor(max_workers=TEMPLATE_BINDING_WORKERS) as pool:
+        pending = {
+            pool.submit(_template_with_fragment_bindings, args, item): index for index, item in enumerate(templates)
+        }
+        try:
+            for future in as_completed(pending):
+                result[pending[future]] = future.result()
+        except Exception:
+            for future in pending:
+                future.cancel()
+            raise
+    return result
+
+
+def _fragment_projection(item: dict[str, object]) -> dict[str, object]:
+    return {
+        **{key: item[key] for key in ("id", "title", "function", "imports", "updated_at") if key in item},
+        **{f"{key}_bytes": _utf8_bytes(item.get(key)) for key in template_engine.CODE_FIELDS},
+    }
+
+
+def _local_fragments(args: argparse.Namespace) -> list[dict[str, object]]:
+    path = getattr(args, "fragments_file", None)
+    return template_engine.fragments(_load_json_file(path, "fragments")) if path else []
+
+
+def _validate_template_request(args, request, existing, *, workspace: workspace_engine.Workspace | None = None) -> None:
+    bff_url = _workspace_bff_url(args, workspace)
+    document = schema_engine.load_cached_schema(bff_url) if bff_url else None
+    try:
+        template_engine.validate_dependencies(request, existing, document)
+    except schema_engine.MissingDefinition as error:
+        raise UsageError(
+            f"Schema references unresolved definition {error.name}. Run 'schema fetch' for this store's "
+            "--bff-url; partials references require the corresponding fragments in the local snapshot."
+        ) from None
+    path = getattr(args, "limits_file", None)
+    if path:
+        current = template_engine.limits(_load_json_file(path, "constructor limits"))
+        template_engine.check_size(request, current, create=args.templates_command == template_engine.CREATE)
+
+
+def _check_request_limits(args, body, *, create=False) -> None:
+    current = template_engine.limits(_request_for_args(args, "GET", "/constructor/limits"))
+    template_engine.check_size(body, current, create=create)
+
+
+def run_limits(args: argparse.Namespace) -> int:
+    result = template_engine.limits(_request_for_args(args, "GET", "/constructor/limits"))
+    if args.out:
+        _save_json_file(Path(args.out).expanduser(), result, "Constructor limits")
+    emit_json(result)
+    return EXIT_OK
+
+
+def run_fragments(args: argparse.Namespace) -> int:
+    if args.fragments_command == "show":
+        result = template_engine.fragment(_request_for_args(args, "GET", f"{FRAGMENTS_ROUTE}/{args.id}"))
+        projected = _fragment_projection(result)
+        try:
+            projected["json_schema"] = json.loads(result["json_schema"])
+        except json.JSONDecodeError:
+            projected["json_schema"] = result["json_schema"]
+            projected["schema_error"] = "Saved schema is not valid JSON; export it to repair before writing."
+    else:
+        query = {"ids": ",".join(args.ids)} if args.ids else None
+        result = template_engine.fragments(_request_for_args(args, "GET", FRAGMENTS_ROUTE, query=query))
+        projected = {"fragments": [_fragment_projection(item) for item in result]}
+    if args.out:
+        _save_json_file(Path(args.out).expanduser(), result, "Fragments")
+        projected["written"] = str(Path(args.out).expanduser())
+    emit_json(projected)
+    return EXIT_OK
+
+
+def run_unused(args: argparse.Namespace) -> int:
+    path = TEMPLATES_ROUTE if args.command == "templates" else FRAGMENTS_ROUTE
+    result = template_engine.ids(_request_for_args(args, "GET", path + "/unused"))
+    if args.out:
+        _save_json_file(Path(args.out).expanduser(), result, "Unused ids")
+    emit_json({"ids": result, "count": len(result)})
+    return EXIT_OK
+
+
+def run_delete(args: argparse.Namespace) -> int:
+    templates = args.command == "templates"
+    path = TEMPLATES_ROUTE if templates else FRAGMENTS_ROUTE
+    unused = args.delete_unused
+    body = None
+    if unused:
+        path += "/unused"
+        selected = "all entities unused at execution time"
+    elif args.id:
+        selected = [args.id]
+        body = {"ids": selected}
+    else:
+        selected = template_engine.ids(
+            _load_json_file(args.ids_file, "ids") if args.ids_file else args.ids,
+            nonempty=True,
+        )
+        body = {"ids": selected}
+    plan = {
+        "operation": f"DELETE {path}",
+        "ids": selected,
+        "warning": (
+            "Deletes template versions and placements from current AND historical constructors. "
+            "Unused means no placement in the latest constructor, including hidden sections. "
+            "Content version restore cannot undo this deletion."
+            if templates
+            else "Unused means unreachable from ALL saved templates through imports. Batch deletion is atomic; "
+            "references from outside the batch cause 400 and nothing is deleted."
+        ),
+    }
+    if args.dry_run or not args.confirm:
+        emit_json(plan)
+        return EXIT_OK if args.dry_run else refuse_mutation("deletion")
+    if body is not None:
+        _check_request_limits(args, body)
+    result = template_engine.ids(_request_for_args(args, "DELETE", path, body=body))
+    emit_json(
+        {
+            "plan": plan,
+            "result": {"deleted_ids": result, "deleted_count": len(result)},
+            "next": "Run content pull into a NEW workspace before further content writes; old snapshots may restore deleted placements.",
+        }
+    )
+    return EXIT_OK
+
+
+def run_templates_pull(args: argparse.Namespace) -> int:
+    details = _template_details(_request_for_args(args, "GET", f"{TEMPLATES_ROUTE}/{args.id}"))
+    request = {
+        key: details[key] for key in TEMPLATE_CREATE_FIELDS - {"fragments_diff", "commit_message"} if key in details
+    }
+    request["commit_message"] = "Update custom section template"
+    snapshot = {
+        "kind": "section-template-workspace",
+        "base_url": resolve_base_url(args.base_url),
+        "bff_url": _optional_bff_url(args),
+        "base": details,
+        "request": request,
+        "base_sha256": hashlib.sha256(canonical_json(details).encode("utf-8")).hexdigest(),
+    }
+    _save_json_file(Path(args.work).expanduser(), snapshot, "Template workspace")
+    emit_json(
+        {
+            "id": args.id,
+            "work_path": args.work,
+            "base_updated_at": details["updated_at"],
+            "next": "Edit request only; updates are live for every consumer. Run templates update --dry-run before confirmation.",
+        }
+    )
+    return EXIT_OK
+
+
+def run_templates_update(args: argparse.Namespace) -> int:
+    snapshot = require_mapping(_load_json_file(args.work, "template workspace"), "Template workspace")
+    if snapshot.get("kind") != "section-template-workspace" or snapshot.get("base_url") != resolve_base_url(
+        args.base_url
+    ):
+        raise UsageError("Template workspace belongs to another API origin or has the wrong kind.")
+    base = _template_details(snapshot.get("base"))
+    if hashlib.sha256(canonical_json(base).encode("utf-8")).hexdigest() != snapshot.get("base_sha256"):
+        raise UsageError("Template workspace.base was modified; pull a new snapshot.")
+    request = validate_template_create(snapshot.get("request"), update=True)
+    if "used_fragments" not in request:
+        raise UsageError("Update requires used_fragments; [] explicitly detaches every fragment.")
+    request, slot = _apply_chrome_slot(request, args.chrome_slot)
+    if request.get("alias") != (base.get("alias") or None):
+        raise UsageError("Changing a template alias in place is unsupported; preserve the pulled alias.")
+    recorded_bff = snapshot.get("bff_url")
+    supplied_bff = _optional_bff_url(args)
+    if recorded_bff and supplied_bff and _storefront_host(recorded_bff) != _storefront_host(supplied_bff):
+        raise UsageError("Template workspace belongs to another storefront schema.")
+    if recorded_bff:
+        args.bff_url = recorded_bff
+    existing = {item["id"]: item for item in base["fragments"]}
+    existing.update({item["id"]: item for item in _local_fragments(args)})
+    request["base_updated_at"] = base["updated_at"]
+    _validate_template_request(args, request, list(existing.values()))
+    plan = template_create_plan(request, slot, show_body=args.show_body)
+    plan.update(
+        {
+            "operation": f"PUT {TEMPLATES_ROUTE}/{base['id']}",
+            "base_updated_at": base["updated_at"],
+            "warning": "LIVE update of the same ID for all consumers, including historical constructor versions. Shared fragments have no version history.",
+        }
+    )
+    if args.dry_run or not args.confirm:
+        emit_json(plan)
+        return EXIT_OK if args.dry_run else refuse_mutation("template update")
+    _check_request_limits(args, request)
+    # The server compares the original timestamp atomically. Never retry a mutation on 409.
+    result = validate_created_section_template(
+        _request_for_args(args, "PUT", f"{TEMPLATES_ROUTE}/{base['id']}", body=request)
+    )
+    emit_json(
+        {
+            "plan": plan,
+            "result": project_created_template(result),
+            "next": "Pull a NEW content workspace and a new template workspace before the next edit.",
+        }
+    )
     return EXIT_OK
 
 
@@ -1361,7 +1643,7 @@ def run_section_show(args: argparse.Namespace) -> int:
     parent_copies = [entry for entry in copies if entry[2].get("section_type") == "parent"]
     _page, _index, section = parent_copies[0] if parent_copies else copies[0]
     widget = section.get("widget")
-    if widget == schema_engine.MYSTIQUE_WIDGET:
+    if widget == MYSTIQUE_WIDGET:
         schema_source: dict[str, object] = {
             "kind": "template_json_schema",
             "template_id": section.get("template_id"),
@@ -1386,20 +1668,20 @@ def run_section_show(args: argparse.Namespace) -> int:
             for page, _idx, copy_section in copies
         ],
     }
-    if widget == schema_engine.MYSTIQUE_WIDGET:
+    if widget == MYSTIQUE_WIDGET:
         result["template_alias"] = pages_engine.template_alias(content, section.get("template_id"))
     slot = pages_engine.chrome_slot_of(section, content)
     if slot is not None:
         result["chrome_slot"] = slot
     menu_ids = (
         pages_engine.chrome_menu_ids(widget, section.get("settings"), content, section.get("template_id"))
-        if slot is not None or widget != schema_engine.MYSTIQUE_WIDGET
+        if slot is not None or widget != MYSTIQUE_WIDGET
         else None
     )
     if menu_ids is not None:
         # Read through every stored form of the setting, so the id is never an object.
         result["menu_ids"] = menu_ids
-        if widget == schema_engine.MYSTIQUE_WIDGET and not menu_ids:
+        if widget == MYSTIQUE_WIDGET and not menu_ids:
             result["menu_ids_note"] = (
                 "This slot's template has no field referencing #/definitions/MenuId, so it points "
                 "at no store menu; its links are in its own settings."
@@ -1415,11 +1697,11 @@ def run_section_show(args: argparse.Namespace) -> int:
 
 def run_templates_versions(args: argparse.Namespace) -> int:
     if args.version_id:
-        result = _request_for_args(args, "GET", f"/section-templates/{args.id}/versions/{args.version_id}")
+        result = _request_for_args(args, "GET", f"{TEMPLATES_ROUTE}/{args.id}/versions/{args.version_id}")
         template = _validate_section_template(result, "Section template version")
         emit_json(_project_template(template, True))
         return EXIT_OK
-    result = _request_for_args(args, "GET", f"/section-templates/{args.id}/versions")
+    result = _request_for_args(args, "GET", f"{TEMPLATES_ROUTE}/{args.id}/versions")
     response = require_mapping(result, "Template versions response")
     raw_versions = response.get("versions")
     if not isinstance(raw_versions, list):
@@ -1441,12 +1723,7 @@ def run_templates_versions(args: argparse.Namespace) -> int:
 
 
 def run_templates_export(args: argparse.Namespace) -> int:
-    result = _request_for_args(args, "GET", "/section-templates")
-    templates = validate_section_templates_response(result)
-    matches = [template for template in templates if template["id"] == args.id]
-    if not matches:
-        raise UsageError(f"Section template with id {args.id!r} was not found.")
-    template = matches[0]
+    template = _template_details(_request_for_args(args, "GET", f"{TEMPLATES_ROUTE}/{args.id}"))
     out_dir = Path(args.out).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     written = {}
@@ -1472,11 +1749,16 @@ def run_templates_export(args: argparse.Namespace) -> int:
                 "id": template["id"],
                 "title": template["title"],
                 "alias": template.get("alias"),
+                "updated_at": template["updated_at"],
+                "used_fragments": template["used_fragments"],
             }
         ),
         encoding="utf-8",
     )
     written["meta"] = str(meta_path)
+    fragments_path = out_dir / "fragments.json"
+    _save_json_file(fragments_path, template["fragments"], "Exported fragments")
+    written["fragments"] = str(fragments_path)
     output: dict[str, object] = {"template_id": args.id, "written": written}
     if isinstance(script, str):
         # 0 means the template has no JS: the size answers that without opening the file.
@@ -1492,9 +1774,7 @@ def _work_path(args: argparse.Namespace) -> Path:
     return Path(args.work).expanduser()
 
 
-def _workspace_bff_url(
-    args: argparse.Namespace, workspace: workspace_engine.Workspace | None = None
-) -> str | None:
+def _workspace_bff_url(args: argparse.Namespace, workspace: workspace_engine.Workspace | None = None) -> str | None:
     """The storefront address for a workspace command: the one its manifest records.
 
     The manifest records the address the workspace was pulled for, so its edits are
@@ -1534,10 +1814,10 @@ def _schema_for_gates(
 ) -> dict[str, object] | None:
     """The cached BFF schema for validation, or None when no cache is reachable.
 
-    Native-widget edits fail closed later without it. A custom-template edit needs it as
-    well when its settings use an editor model (ImageModel, LinkSource, Palette, …) the
-    template takes from the storefront schema, as the templates kit-custom-sections builds
-    do; settings that use none are checked against the pulled catalog alone.
+    Native-widget edits fail closed later without it. Custom-template and bound-fragment
+    schemas also need it when they reference editor models (ImageModel, LinkSource,
+    Palette, …), including optional fields without settings. Self-contained schemas are
+    checked against the pulled catalog alone.
     A workspace pulled without a storefront address (`bff_url: null` in its manifest)
     never borrows the single schema in the cache: that one may belong to another store.
     Only a workspace from an older client, whose manifest has no `bff_url` key at all,
@@ -1562,9 +1842,7 @@ def _no_workspace_schema(lead: str = "") -> UsageError:
     )
 
 
-def _require_workspace_schema(
-    args: argparse.Namespace, workspace: workspace_engine.Workspace
-) -> dict[str, object]:
+def _require_workspace_schema(args: argparse.Namespace, workspace: workspace_engine.Workspace) -> dict[str, object]:
     document = _schema_for_gates(args, workspace)
     if document is None:
         raise _no_workspace_schema()
@@ -1578,9 +1856,9 @@ def _require_rebindable(
 ) -> None:
     """Refuse a template rebind that the storefront could not carry out."""
     widget = section.get("widget")
-    if widget != schema_engine.MYSTIQUE_WIDGET:
+    if widget != MYSTIQUE_WIDGET:
         raise UsageError(
-            f"Only {schema_engine.MYSTIQUE_WIDGET} sections carry a template; this one is "
+            f"Only {MYSTIQUE_WIDGET} sections carry a template; this one is "
             f"{widget!r}. A built-in widget has no template to rebind."
         )
     workspace_engine.section_template(workspace.base, template_id)  # names templates-sync when missing
@@ -1641,12 +1919,12 @@ def _validate_edited_section(
         if models:
             raise _no_workspace_schema(
                 f"Template {candidate.get('template_id')} takes editor models ({', '.join(models[:5])}) "
-                "from the storefront's widget schema, and these settings use them, so they cannot be "
-                "checked without that schema. "
+                "from the storefront's widget schema. Its schemas cannot be checked without "
+                "those models, including optional fields without settings. "
             )
     baseline: tuple[str, ...] = ()
-    if with_baseline and schema_document is not None:
-        baseline = tuple(write_engine._validate_section_settings(section, workspace, schema_document))
+    if with_baseline:
+        baseline = write_engine._validate_section_settings(section, workspace, schema_document).errors
     errors = write_engine.introduced_errors(candidate, workspace, schema_document, baseline)
     if errors:
         raise UsageError("Settings are invalid: " + "; ".join(errors[:5]))
@@ -1655,6 +1933,10 @@ def _validate_edited_section(
 def run_content_pull(args: argparse.Namespace) -> int:
     base_url = resolve_base_url(args.base_url)
     content = _read_content(args)
+    if content["section_template_fragments"]:
+        content["section_templates"] = _templates_with_fragment_bindings(args, content["section_templates"])
+    else:
+        content["section_templates"] = [{**item, "used_fragments": []} for item in content["section_templates"]]
     work_path = Path(args.out).expanduser() if args.out else workspace_engine.default_work_path(base_url)
     # The schema build is matched to this store's storefront only: the single schema in
     # the cache may belong to another store, so it is never taken as a stand-in.
@@ -1699,7 +1981,7 @@ def _switch_slot(
     refusal there never waits on the schema, the storefront or the settings.
     """
     workspace_engine.check_slot_switch(workspace, str(section.get("id")), widget, template_id)
-    if widget != schema_engine.MYSTIQUE_WIDGET and "version" not in settings:
+    if widget != MYSTIQUE_WIDGET and "version" not in settings:
         document = _require_workspace_schema(args, workspace)
         schema_engine.widget_schema(document, widget)
         bff_url = _workspace_bff_url(args, workspace)
@@ -1732,9 +2014,7 @@ def run_section_set(args: argparse.Namespace) -> int:
         return EXIT_OK
     if template_id:
         _require_rebindable(copies[0][2], workspace, template_id)
-    _validate_edited_section(
-        args, workspace, copies[0][2], settings, with_baseline=True, template_id=template_id
-    )
+    _validate_edited_section(args, workspace, copies[0][2], settings, with_baseline=True, template_id=template_id)
     previous_template_id = copies[0][2].get("template_id")
     report = workspace_engine.set_section_settings(workspace, args.id, settings, template_id)
     if template_id and template_id != previous_template_id:
@@ -1750,9 +2030,9 @@ def run_section_add(args: argparse.Namespace) -> int:
     workspace = workspace_engine.load_workspace(_work_path(args))
     settings = load_settings_file(Path(args.settings_file).expanduser(), "Settings")
     page = workspace_engine.select_page(workspace.content, args.page, args.page_id)
-    if args.widget == schema_engine.MYSTIQUE_WIDGET:
+    if args.widget == MYSTIQUE_WIDGET:
         if not args.template_id:
-            raise UsageError(f"{schema_engine.MYSTIQUE_WIDGET} sections require --template-id.")
+            raise UsageError(f"{MYSTIQUE_WIDGET} sections require --template-id.")
         workspace_engine.section_template(workspace.base, args.template_id)
         _refuse_chrome_template_as_section(workspace, args.template_id)
     elif args.template_id:
@@ -1920,9 +2200,7 @@ def _report_inherited_drift(
 ) -> None:
     """Name the copied sections whose settings today's schema flags, and what that means."""
     copied_ids = [
-        str(entry["section_id"])
-        for entry in report.get("content_widgets_added") or []
-        if isinstance(entry, dict)
+        str(entry["section_id"]) for entry in report.get("content_widgets_added") or [] if isinstance(entry, dict)
     ]
     drift = write_engine.inherited_drift(workspace, _schema_for_gates(args, workspace), copied_ids)
     if not drift:
@@ -1996,15 +2274,13 @@ def run_content_push(args: argparse.Namespace) -> int:
     # printed once the server has answered; failures go to stderr as before.
 
     body = write_engine.build_put_body(workspace, commit_message, activate=publish)
+    _check_request_limits(args, body)
     try:
-        result = _request_for_args(args, "PUT", "/constructor/content", body=body)
+        result = _request_for_args(args, "PUT", "/constructor", body=body)
     except ApiError as error:
         if error.status != 409:
             raise
-        latest = validate_content(
-            _request_for_args(args, "GET", "/constructor/content"),
-            "Latest API content after conflict",
-        )
+        latest = _read_content(args)
         emit_json(
             {
                 "error": "version_conflict",
@@ -2313,9 +2589,7 @@ def _menu_plan(
     return plan
 
 
-def _workspace_plan(
-    workspace: dict[str, object], targets: dict[str, set[str]] | None = None
-) -> dict[str, object]:
+def _workspace_plan(workspace: dict[str, object], targets: dict[str, set[str]] | None = None) -> dict[str, object]:
     base = workspace["base"]
     return _menu_plan(
         workspace["menu_id"],
@@ -2737,7 +3011,7 @@ def build_parser() -> argparse.ArgumentParser:
     content_diff.set_defaults(handler=run_content_diff)
     push = content_commands.add_parser(
         "push",
-        help="Confirmed full-replace write of the workspace through PUT /constructor/content.",
+        help="Confirmed full-replace write of the workspace through PUT /constructor.",
     )
     push.add_argument("--work", required=True, help="Workspace file path from 'content pull'.")
     push.add_argument("--commit-message", required=True, help="Human-readable change description.")
@@ -2958,7 +3232,9 @@ def build_parser() -> argparse.ArgumentParser:
     template_export.add_argument("--id", required=True, type=parse_uuid, help="Section-template UUID.")
     template_export.add_argument("--out", required=True, help="Output directory for the exported files.")
     template_export.set_defaults(handler=run_templates_export)
-    create = template_commands.add_parser("create", help="Validate, preview, and create a section template.")
+    create = template_commands.add_parser(
+        template_engine.CREATE, help="Validate, preview, and create a section template."
+    )
     create.add_argument("--file", required=True, help="Path to section-template request JSON.")
     create.add_argument(
         "--chrome-slot",
@@ -2981,8 +3257,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     create.add_argument(
         "--work",
-        help="Workspace file: after a confirmed create the new template is added to its snapshot "
-        "(as 'content templates-sync' would), so it can be placed without pulling again.",
+        help="Use the workspace's dependency catalog and storefront schema. After a confirmed create "
+        "add the template to its snapshot so it can be placed without pulling again.",
     )
     create.add_argument(
         "--show-body",
@@ -2990,6 +3266,55 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add the exact request body (html, css, schema, script) to the plan.",
     )
     create.set_defaults(handler=run_templates_create)
+    create.add_argument("--fragments-file", help="Locally saved fragment array, including transitive imports.")
+    create.add_argument("--limits-file", help="Saved output of 'limits show --out FILE' for offline size checks.")
+    template_pull = template_commands.add_parser(
+        "pull", help="Read one template into an editable, version-protected workspace."
+    )
+    template_pull.add_argument("--id", required=True, type=parse_uuid)
+    template_pull.add_argument("--work", required=True)
+    template_pull.set_defaults(handler=run_templates_pull)
+    update = template_commands.add_parser(
+        template_engine.UPDATE, help="Update the same template ID and its fragment diff immediately."
+    )
+    update.add_argument("--work", required=True)
+    update.add_argument("--chrome-slot", choices=sorted(CHROME_ALIAS_BY_SLOT))
+    update.add_argument("--show-body", action="store_true")
+    update.add_argument("--fragments-file", help="Additional saved fragments being attached or updated.")
+    update.add_argument("--limits-file", help="Saved current limits for offline checks.")
+    _add_write_flags(update, "template update")
+    update.set_defaults(handler=run_templates_update)
+
+    limits = commands.add_parser("limits", help="Read the store's effective constructor limits.")
+    limit_show = limits.add_subparsers(dest="limits_command", required=True).add_parser("show")
+    limit_show.add_argument("--out", help="Also save limits locally for offline validation.")
+    limit_show.set_defaults(handler=run_limits)
+    fragments = commands.add_parser(
+        "fragments", help="Read and delete shared fragments; upsert through templates create/update."
+    )
+    fragment_commands = fragments.add_subparsers(dest="fragments_command", required=True)
+    fragment_list = fragment_commands.add_parser("list")
+    fragment_list.add_argument("--ids", type=parse_uuid_list)
+    fragment_list.add_argument("--out", help="Save full fragment bodies as a local array.")
+    fragment_list.set_defaults(handler=run_fragments)
+    fragment_show = fragment_commands.add_parser("show")
+    fragment_show.add_argument("--id", type=parse_uuid, required=True)
+    fragment_show.add_argument("--out", help="Save the full fragment object locally.")
+    fragment_show.set_defaults(handler=run_fragments)
+    for subcommands, is_template in ((template_commands, True), (fragment_commands, False)):
+        unused = subcommands.add_parser("unused", help="Read unused IDs only.")
+        unused.add_argument("--out", help="Save a JSON array of IDs for batch deletion.")
+        unused.set_defaults(handler=run_unused)
+        for name, delete_unused in ((template_engine.DELETE, False), ("delete-unused", True)):
+            deletion = subcommands.add_parser(name, help="Delete with explicit confirmation; takes effect immediately.")
+            if not delete_unused:
+                selector = deletion.add_mutually_exclusive_group(required=True)
+                if is_template:
+                    selector.add_argument("--id", type=parse_uuid)
+                selector.add_argument("--ids", type=parse_uuid_list)
+                selector.add_argument("--ids-file", help="JSON array of IDs; select a bounded batch yourself.")
+            _add_write_flags(deletion, "deletion")
+            deletion.set_defaults(handler=run_delete, delete_unused=delete_unused, id=None, ids=None, ids_file=None)
 
     media = commands.add_parser("media", help="Upload local storefront media and inspect video status.")
     media_commands = media.add_subparsers(dest="media_command", required=True)

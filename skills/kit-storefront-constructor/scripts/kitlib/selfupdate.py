@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -51,6 +52,7 @@ STATE_FILE = STATE_DIRECTORY / "update-state.json"
 # Каталог агента -> имя, которое понимает install.py.
 AGENT_DIRECTORIES = {".claude": "claude-code", ".codex": "codex"}
 
+_response_headers_lock = threading.Lock()
 _latest_seen: "dict[str, str]" = {}
 
 
@@ -72,7 +74,8 @@ def note_response_headers(headers: "Mapping[str, str] | None") -> None:
         return
     if not value:
         return
-    _latest_seen.update(parse_latest_header(value))
+    with _response_headers_lock:
+        _latest_seen.update(parse_latest_header(value))
 
 
 def parse_latest_header(value: str) -> "dict[str, str]":
