@@ -1,7 +1,7 @@
 interface:
   display_name: "Яндекс.Кит storefront constructor"
   short_description: "Edit storefronts, templates and shared fragments safely"
-  default_prompt: "Use $kit-storefront-constructor to inspect and edit storefront content, templates and shared fragments. Use the workspace's saved storefront schema and dependency bindings, validate each resulting dependency graph, preview changes, and require explicit confirmation for every live write or deletion."
+  default_prompt: "Use $kit-storefront-constructor to inspect dependencies, edit source-CAS fragment workspaces and templates, show all live consumer impact before confirmation, or rehearse markup on a temporary template in a no-publish proposal. Report successful server writes separately from local result-save errors; never resend an applied batch."
   brand_color: "#FC3F1D"
 
 policy:

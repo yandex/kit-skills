@@ -55,9 +55,9 @@ def decode_schema(raw: object, label: str) -> dict[str, object]:
     return require_mapping(value, f"{label}.json_schema")
 
 
-def fragment(value: object, *, request: bool = False) -> dict[str, object]:
+def fragment(value: object, *, request: bool = False, source_cas: bool = False) -> dict[str, object]:
     value = require_mapping(value, "Fragment")
-    if request and value.keys() - FRAGMENT_FIELDS:
+    if request and value.keys() - (FRAGMENT_FIELDS | ({"base_updated_at"} if source_cas else set())):
         raise UsageError("Fragment request has unsupported fields.")
     for key in FRAGMENT_FIELDS - {"imports"}:
         if not isinstance(value.get(key), str):
@@ -65,6 +65,10 @@ def fragment(value: object, *, request: bool = False) -> dict[str, object]:
     identifier = ids([value["id"]], "Fragment.id")[0]
     imports = ids(value.get("imports"), "Fragment.imports")
     if request:
+        if "base_updated_at" in value and (
+            not isinstance(value["base_updated_at"], str) or not value["base_updated_at"]
+        ):
+            raise UsageError("Fragment.base_updated_at must be a non-empty source timestamp.")
         if not value["function"].strip():
             raise UsageError("Fragment.function must not be empty.")
         decode_schema(value["json_schema"], "Fragment")
@@ -94,7 +98,7 @@ def validate_diff(value: object) -> dict[str, object]:
         else:
             if not isinstance(items, list):
                 raise UsageError(f"fragments_diff.{operation} must be an array.")
-            items = [fragment(item, request=True) for item in items]
+            items = [fragment(item, request=True, source_cas=operation == UPDATE) for item in items]
             keys = [item["id"] for item in items]
         if len(set(keys)) != len(keys) or touched.intersection(keys):
             raise UsageError("A fragment id may appear only once in fragments_diff.")

@@ -29,6 +29,7 @@ if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
 from kitlib import compact as compact_engine  # noqa: E402
+from kitlib import fragments as fragment_engine  # noqa: E402
 from kitlib import menu as menu_engine  # noqa: E402
 from kitlib import pages as pages_engine  # noqa: E402
 from kitlib import schema as schema_engine  # noqa: E402
@@ -40,6 +41,7 @@ from kitlib import write as write_engine  # noqa: E402
 from kitlib.common import (  # noqa: E402
     DEFINITION_REF_PREFIX,
     MYSTIQUE_WIDGET,
+    PARTIAL_DEFINITION_PREFIX,
     REQUEST_TIMEOUT_SECONDS,
     ApiError,
     TOKEN_PATTERN,
@@ -1221,7 +1223,9 @@ def run_templates_create(args: argparse.Namespace) -> int:
     workspace = workspace_engine.load_workspace(Path(work).expanduser()) if work else None
     if workspace is not None and any(request.get("fragments_diff", {}).values()):
         raise UsageError("Create with fragments_diff requires a fresh content pull afterwards; omit --work.")
-    existing = _local_fragments(args)
+    additional = _local_fragments(args)
+    fragment_plan, source_fragments = _nested_fragment_plan(args, request, additional_fragments=additional)
+    existing = list({item["id"]: item for item in [*source_fragments, *additional]}.values())
     if workspace is not None:
         merged = {item["id"]: item for item in workspace.base["section_template_fragments"]}
         merged.update({item["id"]: item for item in existing})
@@ -1229,6 +1233,8 @@ def run_templates_create(args: argparse.Namespace) -> int:
         existing = template_engine.reachable_fragments(request.get("used_fragments", []), list(merged.values()))
     _validate_template_request(args, request, existing, workspace=workspace)
     plan = template_create_plan(request, slot, show_body=bool(getattr(args, "show_body", False)))
+    if fragment_plan is not None:
+        plan["shared_fragment_impact"] = fragment_plan
     if workspace is not None:
         template_engine.reachable_fragments(
             request.get("used_fragments", []), workspace.base["section_template_fragments"]
@@ -1244,6 +1250,7 @@ def run_templates_create(args: argparse.Namespace) -> int:
         )
         return EXIT_REFUSED
 
+    _recheck_fragment_impact(args, fragment_plan)
     _check_request_limits(args, request, create=True)
     result = validate_created_section_template(
         _request_for_args(
@@ -1345,16 +1352,27 @@ def _local_fragments(args: argparse.Namespace) -> list[dict[str, object]]:
     return template_engine.fragments(_load_json_file(path, "fragments")) if path else []
 
 
-def _validate_template_request(args, request, existing, *, workspace: workspace_engine.Workspace | None = None) -> None:
-    bff_url = _workspace_bff_url(args, workspace)
-    document = schema_engine.load_cached_schema(bff_url) if bff_url else None
+def _with_storefront_definitions(validate, bff_url):
+    """Use a store's cached schema only when local definitions cannot resolve a ref."""
     try:
-        template_engine.validate_dependencies(request, existing, document)
+        return validate(None)
     except schema_engine.MissingDefinition as error:
+        if bff_url and not error.name.startswith(PARTIAL_DEFINITION_PREFIX):
+            try:
+                return validate(schema_engine.load_cached_schema(bff_url))
+            except schema_engine.MissingDefinition as unresolved:
+                error = unresolved
         raise UsageError(
             f"Schema references unresolved definition {error.name}. Run 'schema fetch' for this store's "
             "--bff-url; partials references require the corresponding fragments in the local snapshot."
         ) from None
+
+
+def _validate_template_request(args, request, existing, *, workspace: workspace_engine.Workspace | None = None) -> None:
+    _with_storefront_definitions(
+        lambda document: template_engine.validate_dependencies(request, existing, document),
+        _workspace_bff_url(args, workspace),
+    )
     path = getattr(args, "limits_file", None)
     if path:
         current = template_engine.limits(_load_json_file(path, "constructor limits"))
@@ -1394,6 +1412,181 @@ def run_fragments(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _prepare_fragment_batch(args, snapshot, bff_url, additional_fragments=()):
+    return _with_storefront_definitions(
+        lambda schema: fragment_engine.prepare(snapshot, resolve_base_url(args.base_url), schema, additional_fragments),
+        bff_url,
+    )
+
+
+def _nested_fragment_plan(args, request, base_fragments=(), additional_fragments=()):
+    diff = request.get("fragments_diff", {})
+    if not (diff.get(template_engine.UPDATE) or diff.get(template_engine.DELETE)):
+        return None, []
+    path = getattr(args, "fragment_work", None)
+    if not path:
+        raise UsageError(
+            "Shared fragment update/delete requires --fragment-work from 'fragments pull --ids ... --work ...' to review saved usage and source timestamps. Or use fragments batch for a standalone edit."
+        )
+    snapshot = require_mapping(_load_json_file(path, "fragment workspace"), "Fragment workspace")
+    nested = {
+        **snapshot,
+        "request": {
+            **diff,
+            template_engine.DELETE: [{"id": identifier} for identifier in diff.get(template_engine.DELETE, [])],
+        },
+    }
+    supplied_bff = _optional_bff_url(args)
+    recorded_bff = snapshot.get("bff_url")
+    if recorded_bff and supplied_bff and _storefront_host(recorded_bff) != _storefront_host(supplied_bff):
+        raise UsageError("Fragment workspace belongs to another storefront schema.")
+    bff_url = recorded_bff or supplied_bff
+    if recorded_bff:
+        args.bff_url = recorded_bff
+    source_fragments = template_engine.fragments(
+        require_mapping(snapshot.get("base"), "Fragment workspace.base").get("fragments")
+    )
+    additional = {item["id"]: item for item in [*base_fragments, *source_fragments, *additional_fragments]}
+    body, plan = _prepare_fragment_batch(args, nested, bff_url, list(additional.values()))
+    template_source = {item["id"]: item for item in base_fragments}
+    for item in body[template_engine.UPDATE]:
+        source = template_source.get(item["id"])
+        if source is not None and source.get("updated_at") != item["base_updated_at"]:
+            raise UsageError(
+                "Template and fragment workspaces have different source timestamps; explicitly pull consistent snapshots."
+            )
+    request["fragments_diff"] = {**diff, template_engine.UPDATE: body[template_engine.UPDATE]}
+    plan["nested_delete_concurrency"] = (
+        "Nested delete uses the legacy template contract without fragment CAS; use standalone fragments batch for timestamp-guarded deletion."
+    )
+    return plan, snapshot["base"]["fragments"]
+
+
+def _recheck_fragment_impact(args, plan):
+    if plan is None:
+        return
+    current_graphs = {}
+    for identifier in plan["usage_sha256"]:
+        current = fragment_engine.graph(
+            _request_for_args(args, "GET", f"{FRAGMENTS_ROUTE}/{identifier}/usage"), identifier, "usage"
+        )
+        current_graphs[identifier] = current
+    current_hashes = {
+        identifier: fragment_engine.digest(fragment_engine.impact(value))
+        for identifier, value in current_graphs.items()
+    }
+    if current_hashes != plan["usage_sha256"]:
+        emit_json(
+            {
+                "plan": plan,
+                "current_impact": fragment_engine.merged_impact(current_graphs),
+                "written": False,
+                "next": "Impact changed since pull. Review the current consumers and explicitly pull a new workspace before confirming again.",
+            }
+        )
+        raise UsageError("Fragment usage changed; no mutation was sent. Review current impact before confirming again.")
+
+
+def run_fragment_graph(args: argparse.Namespace) -> int:
+    kind = args.fragments_command
+    raw = _request_for_args(args, "GET", f"{FRAGMENTS_ROUTE}/{args.id}/{kind}")
+    result = fragment_engine.graph(raw, args.id, kind)
+    if args.out:
+        _save_json_file(Path(args.out).expanduser(), raw, "Fragment graph")
+    emit_json(result)
+    return EXIT_OK
+
+
+def run_fragments_workspace(args: argparse.Namespace) -> int:
+    origin = resolve_base_url(args.base_url)
+    selected = args.ids if args.fragments_command == "pull" else []
+    records, usage = [], {}
+    if selected:
+        closure = set(selected)
+        for identifier in selected:
+            imports = fragment_engine.graph(
+                _request_for_args(args, "GET", f"{FRAGMENTS_ROUTE}/{identifier}/imports"), identifier, "imports"
+            )
+            closure.update(item["id"] for item in imports["fragments"])
+            usage[identifier] = _request_for_args(args, "GET", f"{FRAGMENTS_ROUTE}/{identifier}/usage")
+            fragment_engine.graph(usage[identifier], identifier, "usage")
+        records = template_engine.fragments(
+            _request_for_args(args, "GET", FRAGMENTS_ROUTE, query={"ids": ",".join(sorted(closure))})
+        )
+        if {item["id"] for item in records} != closure:
+            raise UsageError("Fragment catalog changed during pull; no workspace saved. Pull again.")
+        for item in records:
+            if item["id"] in usage and item.get("updated_at") != usage[item["id"]]["fragment"]["updated_at"]:
+                raise UsageError("Fragment changed during pull; no workspace saved. Pull again.")
+    template_engine.reachable_fragments(selected, records)
+    snapshot = fragment_engine.workspace(origin, records, usage, selected)
+    snapshot["bff_url"] = _optional_bff_url(args)
+    _save_json_file(Path(args.work).expanduser(), snapshot, "Fragment workspace")
+    emit_json(
+        {
+            "work_path": args.work,
+            "fragments": [_fragment_projection(item) for item in records],
+            "next": "Edit request.create/update/delete only. Run fragments batch --dry-run, review live impact, then obtain explicit confirmation.",
+        }
+    )
+    return EXIT_OK
+
+
+def run_fragments_batch(args: argparse.Namespace) -> int:
+    snapshot = require_mapping(_load_json_file(args.work, "fragment workspace"), "Fragment workspace")
+    recorded_bff = snapshot.get("bff_url")
+    supplied_bff = _optional_bff_url(args)
+    if recorded_bff and supplied_bff and _storefront_host(recorded_bff) != _storefront_host(supplied_bff):
+        raise UsageError("Fragment workspace belongs to another storefront schema.")
+    bff_url = recorded_bff or supplied_bff
+    body, plan = _prepare_fragment_batch(args, snapshot, bff_url)
+    if args.limits_file:
+        limits = template_engine.limits(_load_json_file(args.limits_file, "constructor limits"))
+        fragment_engine.check_limits(body, limits)
+    if args.show_body:
+        plan["body"] = body
+    if args.dry_run or not args.confirm:
+        emit_json(plan)
+        return EXIT_OK if args.dry_run else refuse_mutation("live shared-fragment batch")
+    _recheck_fragment_impact(args, plan)
+    # Never refresh source timestamps here. The server guards the pulled timestamps atomically.
+    current_limits = template_engine.limits(_request_for_args(args, "GET", "/constructor/limits"))
+    fragment_engine.check_limits(body, current_limits)
+    raw = require_mapping(
+        _request_for_args(args, "POST", FRAGMENTS_ROUTE + "/batch", body=body), "Fragment batch response"
+    )
+    created = template_engine.fragments(raw.get("created"))
+    updated = template_engine.fragments(raw.get("updated"))
+    deleted = template_engine.ids(raw.get("deleted_ids"))
+    for operation, result in ((template_engine.CREATE, created), (template_engine.UPDATE, updated)):
+        if {item["id"] for item in result} != {item["id"] for item in body[operation]}:
+            raise UsageError(
+                "Fragment batch response IDs differ from request; inspect current state before further writes."
+            )
+    if set(deleted) != {item["id"] for item in body[template_engine.DELETE]}:
+        raise UsageError("Fragment batch deletion response differs; inspect current state before further writes.")
+    result_path = Path(args.work).expanduser().with_suffix(".result.json")
+    saved = {"written": str(result_path)}
+    try:
+        _save_json_file(result_path, raw, "Fragment batch result")
+    except UsageError as error:
+        saved = {"written": False, "result_save_error": str(error)}
+    emit_json(
+        {
+            "server_success": True,
+            "plan": plan,
+            "result": {
+                "created": [_fragment_projection(item) for item in created],
+                "updated": [_fragment_projection(item) for item in updated],
+                "deleted_ids": deleted,
+            },
+            **saved,
+            "next": "Pull new fragment and content workspaces before further writes. No automatic retry or rollback.",
+        }
+    )
+    return EXIT_OK
+
+
 def run_unused(args: argparse.Namespace) -> int:
     path = TEMPLATES_ROUTE if args.command == "templates" else FRAGMENTS_ROUTE
     result = template_engine.ids(_request_for_args(args, "GET", path + "/unused"))
@@ -1429,7 +1622,8 @@ def run_delete(args: argparse.Namespace) -> int:
             "Content version restore cannot undo this deletion."
             if templates
             else "Unused means unreachable from ALL saved templates through imports. Batch deletion is atomic; "
-            "references from outside the batch cause 400 and nothing is deleted."
+            "references from outside the batch cause 400 and nothing is deleted. This legacy DELETE has no "
+            "fragment source CAS; prefer fragments pull/batch for timestamp-guarded deletion."
         ),
     }
     if args.dry_run or not args.confirm:
@@ -1495,11 +1689,14 @@ def run_templates_update(args: argparse.Namespace) -> int:
         raise UsageError("Template workspace belongs to another storefront schema.")
     if recorded_bff:
         args.bff_url = recorded_bff
-    existing = {item["id"]: item for item in base["fragments"]}
-    existing.update({item["id"]: item for item in _local_fragments(args)})
+    additional = _local_fragments(args)
+    fragment_plan, source_fragments = _nested_fragment_plan(args, request, base["fragments"], additional)
+    existing = {item["id"]: item for item in [*base["fragments"], *source_fragments, *additional]}
     request["base_updated_at"] = base["updated_at"]
     _validate_template_request(args, request, list(existing.values()))
     plan = template_create_plan(request, slot, show_body=args.show_body)
+    if fragment_plan is not None:
+        plan["shared_fragment_impact"] = fragment_plan
     plan.update(
         {
             "operation": f"PUT {TEMPLATES_ROUTE}/{base['id']}",
@@ -1510,6 +1707,7 @@ def run_templates_update(args: argparse.Namespace) -> int:
     if args.dry_run or not args.confirm:
         emit_json(plan)
         return EXIT_OK if args.dry_run else refuse_mutation("template update")
+    _recheck_fragment_impact(args, fragment_plan)
     _check_request_limits(args, request)
     # The server compares the original timestamp atomically. Never retry a mutation on 409.
     result = validate_created_section_template(
@@ -2869,9 +3067,7 @@ def run_logo_restore(args: argparse.Namespace) -> int:
     saved = snapshot.get("logo")
     logo = _logo_value(saved) if isinstance(saved, dict) else None
     if logo is None:
-        raise UsageError(
-            "The snapshot holds no logo: the store had none, and this API cannot remove a logo."
-        )
+        raise UsageError("The snapshot holds no logo: the store had none, and this API cannot remove a logo.")
     if args.dry_run or not args.confirm:
         emit_json({"plan": {"logo": _project_logo(logo), "taken_at": snapshot.get("taken_at")}})
         if args.dry_run:
@@ -2921,8 +3117,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--skill-harness",
-        help="Optional: the agent running this skill, e.g. claude-code or codex. "
-        "Omitted if not passed.",
+        help="Optional: the agent running this skill, e.g. claude-code or codex. " "Omitted if not passed.",
     )
 
     commands = parser.add_subparsers(dest="command", required=True)
@@ -3190,7 +3385,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     schema = commands.add_parser("schema", help="Schemas of the built-in widgets, read from the store's own site.")
     schema_commands = schema.add_subparsers(dest="schema_command", required=True)
-    schema_fetch = schema_commands.add_parser("fetch", help="Fetch the widget schemas and cache them, refetching only when changed.")
+    schema_fetch = schema_commands.add_parser(
+        "fetch", help="Fetch the widget schemas and cache them, refetching only when changed."
+    )
     schema_fetch.add_argument("--force", action="store_true", help="Ignore the cached ETag and refetch.")
     schema_fetch.set_defaults(handler=run_schema_fetch)
     schema_commands.add_parser("widgets", help="List cached native widgets compactly.").set_defaults(
@@ -3266,6 +3463,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Add the exact request body (html, css, schema, script) to the plan.",
     )
     create.set_defaults(handler=run_templates_create)
+    create.add_argument(
+        "--fragment-work", help="Pulled fragment workspace for nested shared update/delete impact and source CAS."
+    )
     create.add_argument("--fragments-file", help="Locally saved fragment array, including transitive imports.")
     create.add_argument("--limits-file", help="Saved output of 'limits show --out FILE' for offline size checks.")
     template_pull = template_commands.add_parser(
@@ -3280,6 +3480,9 @@ def build_parser() -> argparse.ArgumentParser:
     update.add_argument("--work", required=True)
     update.add_argument("--chrome-slot", choices=sorted(CHROME_ALIAS_BY_SLOT))
     update.add_argument("--show-body", action="store_true")
+    update.add_argument(
+        "--fragment-work", help="Pulled fragment workspace for nested shared update/delete impact and source CAS."
+    )
     update.add_argument("--fragments-file", help="Additional saved fragments being attached or updated.")
     update.add_argument("--limits-file", help="Saved current limits for offline checks.")
     _add_write_flags(update, "template update")
@@ -3290,7 +3493,7 @@ def build_parser() -> argparse.ArgumentParser:
     limit_show.add_argument("--out", help="Also save limits locally for offline validation.")
     limit_show.set_defaults(handler=run_limits)
     fragments = commands.add_parser(
-        "fragments", help="Read and delete shared fragments; upsert through templates create/update."
+        "fragments", help="Inspect dependencies and manage shared fragment workspaces with atomic CAS batches."
     )
     fragment_commands = fragments.add_subparsers(dest="fragments_command", required=True)
     fragment_list = fragment_commands.add_parser("list")
@@ -3301,6 +3504,27 @@ def build_parser() -> argparse.ArgumentParser:
     fragment_show.add_argument("--id", type=parse_uuid, required=True)
     fragment_show.add_argument("--out", help="Save the full fragment object locally.")
     fragment_show.set_defaults(handler=run_fragments)
+    for kind in ("usage", "imports"):
+        graph = fragment_commands.add_parser(kind, help="Read compact current dependency metadata without code bodies.")
+        graph.add_argument("--id", type=parse_uuid, required=True)
+        graph.add_argument("--out", help="Save the full graph snapshot locally.")
+        graph.set_defaults(handler=run_fragment_graph)
+    for name in ("init", "pull"):
+        workspace = fragment_commands.add_parser(name, help="Prepare a standalone fragment workspace; init is offline.")
+        workspace.add_argument("--work", required=True)
+        if name == "pull":
+            workspace.add_argument(
+                "--ids", type=parse_uuid_list, required=True, help="Selected source IDs and their dependency closure."
+            )
+        workspace.set_defaults(handler=run_fragments_workspace)
+    batch = fragment_commands.add_parser(
+        "batch", help="Atomic standalone create/update/delete with pulled source timestamps."
+    )
+    batch.add_argument("--work", required=True)
+    batch.add_argument("--limits-file", help="Saved limits for offline validation.")
+    batch.add_argument("--show-body", action="store_true", help="Include complete code request in the local plan.")
+    _add_write_flags(batch, "live shared-fragment batch")
+    batch.set_defaults(handler=run_fragments_batch)
     for subcommands, is_template in ((template_commands, True), (fragment_commands, False)):
         unused = subcommands.add_parser("unused", help="Read unused IDs only.")
         unused.add_argument("--out", help="Save a JSON array of IDs for batch deletion.")
@@ -3394,7 +3618,9 @@ def build_parser() -> argparse.ArgumentParser:
     logo_commands.add_parser("show", help="Show the current store logo.").set_defaults(handler=run_logo_show)
     logo_set = logo_commands.add_parser("set", help="Upload a local image and make it the store logo.")
     logo_set.add_argument("--file", required=True, help="Path to a local JPEG, PNG or WEBP file, at most 5 MB.")
-    logo_set.add_argument("--snapshot-out", help="Where to save the previous logo (default: ./logo-snapshot-<time>.json).")
+    logo_set.add_argument(
+        "--snapshot-out", help="Where to save the previous logo (default: ./logo-snapshot-<time>.json)."
+    )
     _add_write_flags(logo_set, "logo change")
     logo_set.set_defaults(handler=run_logo_set)
     logo_restore = logo_commands.add_parser("restore", help="Put back the logo saved by 'logo set'.")

@@ -50,7 +50,7 @@ Routes, projections, and exit codes: [./references/api.md](./references/api.md).
   version revert touches them. The push gate refusing a workspace with modified
   `section_templates` is a safety boundary — do not remove it. Markup previews go through
   a temporary template plus a `template_id` rebind. A reviewed update then targets the original ID
-  with `base_updated_at`; shared fragments must be cloned for previews and are not versioned.
+  with `base_updated_at`; shared fragments are not versioned.
   `content templates-sync` (and `templates create --work`) only ever adds templates the
   snapshot lacks, to the working copy and the base alike, refreshing the base digest and
   never the base version; a known template that changed on the server is reported, never
@@ -203,3 +203,18 @@ When safety or contract behavior changes, update together: `./SKILL.md`,
 `./references/api.md`, `./references/workflow.md`, `./scripts/kit.py` and
 `./agents/openai.yaml` (kept in sync with the `SKILL.md` frontmatter), plus the
 evaluation suite in the internal package.
+
+## Standalone fragment contract
+
+- Fixed `fragments usage/imports` reads return current compact unique dependency nodes and direct edges; usage includes every saved template and latest placements, hidden/unplaced included.
+- `fragments pull` fetches source bodies for selected roots plus their forward imports only, saves usage and API origin, and never fetches the complete code catalog. `init` is offline for creates.
+- `fragments batch` sends complete creates/updates and source-CAS deletes in one atomic request. Fill update/delete timestamps only from the fingerprinted pulled source, never refresh them on confirmation or retry.
+- Offline and unconfirmed paths perform no token/network access. Plans merge consumer impact without duplicates and contain no code unless explicitly requested. Confirmed paths recheck saved impact and refuse changes before mutation. This recheck cannot exclude consumers added concurrently afterwards.
+- Preserve the fast confirmed in-place shared update. Before consent, disclose immediate current-storefront changes without preview, all affected consumers, and no fragment history/content rollback. Temporary-template creation consent is separate.
+- Combined template+fragment updates require a selected fragment workspace for saved impact and fragment source timestamps. Template CAS alone does not guard fragment code; nested UUID-array deletes remain legacy without CAS. Recommend standalone batch for CAS deletion.
+- Backend graph/batch capability must be deployed before publishing these commands. Publish the release before advertising a newer automatic-update version.
+- Additional template catalogs and `--fragments-file` resolve imports before nested validation; explicit `--fragments-file` records take priority over saved dependency bodies in both validation stages, while fragment-workspace source timestamps and saved usage remain authoritative for mutations. Load frontend schema caches only for unresolved frontend definitions, preserving the storefront-origin check even when no cache is needed.
+- After a successful batch, always report `server_success` and compact applied operations. A local result-file error is `result_save_error` with `written: false`, not a failed server mutation; return success and never repeat the POST.
+- Document and preserve create → update → delete semantics for both standalone and nested fragment writes. Do not plan name handoffs or swaps that depend on a later write freeing a function. Prefer the original ID/function for code fixes or fresh unique names for replacements; any required name reuse needs separately reviewed/confirmed writes and fresh pulls, never an automatic split or retry.
+- Keep pull/write scope explicit: selected roots are prefilled updates, dependency bodies do not carry their own usage unless selected, and unchanged/read-only targets should be removed from request. Usage is declared metadata without settings; source CAS does not guard consumers or read-only dependencies.
+- Explain graph-aware cleanup: unused importers still block deleting dependencies. Use approved importer chains in one batch or importer-first confirmed batches with fresh usage; never expand deletion into used consumers. No self-imports/cycles; new parent/child records may be created together.

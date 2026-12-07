@@ -1,7 +1,7 @@
 interface:
   display_name: "Яндекс.Кит custom sections"
   short_description: "Build and lint custom storefront sections offline"
-  default_prompt: "Use $kit-custom-sections to build and lint a custom storefront section offline, prepare files and upload commands for kit-storefront-constructor, and guide a reviewed update of an existing template while preserving its original ID."
+  default_prompt: "Use $kit-custom-sections to author and lint custom sections offline, prepare an isolated temporary-template proposal, and hand off reviewed shared-fragment updates with explicit live-impact consent to kit-storefront-constructor."
   brand_color: "#FC3F1D"
 
 policy:
