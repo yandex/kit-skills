@@ -248,6 +248,10 @@ What to tell the user before they switch: the storefront has behaviour tied to t
 
 ## Templates, fragments, and limits
 
+If a change could exhaust a limit or a limit error occurs, compare current and projected usage against the limits returned by `limits show`. Identify the largest contributors and check what can be reused or simplified without losing required behavior.
+
+If the limit still blocks the task, offer a support draft with a concrete example, usage, limit, alternatives considered, why they fall short, and the minimum needed with calculations. Flag unknowns. Never send it automatically.
+
 The standalone graph and batch routes require a supporting Experimental API backend. Roll out the backend first, then this client/skill release; publish the client before advertising its version for automatic updates. A 404 is not permission to fall back to a live template mutation.
 
 ```bash

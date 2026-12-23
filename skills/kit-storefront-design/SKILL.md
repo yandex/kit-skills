@@ -54,6 +54,8 @@ kit.py … sections list --page main
 scripts/design.py plan lint --work work.json --page main     # what is wrong now
 ```
 
+Before adding pages or sections, compare projected usage against the limits returned by `kit.py … limits show`. Reuse templates when only content differs and the layout and links can stay intact.
+
 **3. Pick the recipe and the look.** Match the niche and the page type; `home-universal` when nothing fits, `home-other-niche` for a niche the sample lacks (it leans to fashion and beauty: food, pets, electronics, auto parts and service businesses are absent or too rare to count). Then pick a look in [`references/looks.md`](references/looks.md) (journal, gallery, dense catalog, playful, dark drop, premium) and name it in the plan with the 2-3 moves that set this store apart: the recipe is the sample's median, the look is what this store looks like. A recipe or preset marked *optional idea* rests on fewer than 3 stores of the sample: use it when the user asks for it or the look names it, never as a slot's first option. Product pages: [`references/product-page.md`](references/product-page.md); category, catalog and search: [`references/listing.md`](references/listing.md).
 
 ```bash
